@@ -1,0 +1,105 @@
+# Kafka con Docker Compose: ZooKeeper + 3 brokers + Kafka UI (basado en la guía 3.2.1)
+# Levantar: docker compose up -d
+# Verificar: docker compose ps   (deben quedar 5 contenedores arriba)
+#
+# Se omite 'version' (la guía usa '3.8'): Docker Compose v2 lo marca como obsoleto y lo ignora
+# 3 brokers: factor de réplica 3 = estándar de producción, tolera la caída de 2 brokers (guía 3.3.1)
+
+services:
+  # ZooKeeper: Coordinador del cluster Kafka (guía 3.2.1)
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper
+    environment:
+      # Puerto donde los brokers se conectan a ZooKeeper (guía 3.2.1)
+      ZOOKEEPER_CLIENT_PORT: 2181
+      # Unidad básica de tiempo de ZooKeeper en ms (heartbeats y timeouts) (guía 3.2.1)
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+
+  # Kafka Broker 1: Servidor de mensajes (guía 3.2.1)
+  kafka-1:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka-1
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092" # Puerto externo para conectar desde mi PC
+    environment:
+      # ID único del broker dentro del cluster (guía 3.2.1)
+      KAFKA_BROKER_ID: 1
+      # Dónde está ZooKeeper (guía 3.2.1)
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      # Configuración para permitir conexiones internas (Docker) y externas (Tu PC) (guía 3.2.1)
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-1:29092,PLAINTEXT_HOST://localhost:9092
+      # Puertos donde escucha de verdad: 29092 dentro de Docker y SU propio puerto (9092) hacia mi PC
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092
+      # Ambos listeners sin cifrado (PLAINTEXT) (guía 3.2.1)
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      # Los brokers hablan entre sí por la red interna de Docker (guía 3.2.1)
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      # Réplicas del tópico interno de offsets: 3 porque hay 3 brokers (la guía usa 1)
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+      # Los tópicos se crean a propósito, no automáticamente (guía 3.2.1)
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # Limita la RAM de la JVM del broker
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+
+  # Kafka Broker 2: misma configuración, con ID 2 y puerto externo 9093
+  kafka-2:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka-2
+    depends_on:
+      - zookeeper
+    ports:
+      - "9093:9093" # Puerto externo para conectar desde mi PC
+    environment:
+      KAFKA_BROKER_ID: 2
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      # Interno: kafka-2:29092 / Externo: localhost:9093 (guía 3.2.1)
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-2:29092,PLAINTEXT_HOST://localhost:9093
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+
+  # Kafka Broker 3: misma configuración, con ID 3 y puerto externo 9094
+  kafka-3:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka-3
+    depends_on:
+      - zookeeper
+    ports:
+      - "9094:9094" # Puerto externo para conectar desde mi PC
+    environment:
+      KAFKA_BROKER_ID: 3
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      # Interno: kafka-3:29092 / Externo: localhost:9094 (guía 3.2.1)
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-3:29092,PLAINTEXT_HOST://localhost:9094
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+
+  # Kafka UI: Interfaz web para administrar Kafka (guía 3.2.1)
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    depends_on:
+      - kafka-1
+      - kafka-2
+      - kafka-3
+    ports:
+      - "8090:8080" # Kafka UI en el 8090 de mi PC porque el 8080 lo usa ms-reservas
+    environment:
+      # Nombre del cluster que se muestra en la UI (guía 3.2.1)
+      KAFKA_CLUSTERS_0_NAME: local
+      # Brokers a los que se conecta la UI, por la red interna de Docker
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-1:29092,kafka-2:29092,kafka-3:29092
+      # Dónde está ZooKeeper (guía 3.2.1)
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
