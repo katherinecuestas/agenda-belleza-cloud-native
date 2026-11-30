@@ -1,12 +1,13 @@
 # Pipelines de GitHub Actions · Agenda Belleza
 
-El repositorio tiene 6 workflows en `.github/workflows/`: cuatro de **build** (prueban y empaquetan) y dos de **deploy** (publican en AWS). Cada deploy se dispara solo cuando su build termina bien en `main`.
+El repositorio tiene 7 workflows en `.github/workflows/`: cinco de **build** (prueban y empaquetan) y dos de **deploy** (publican en AWS). Cada deploy se dispara solo cuando su build termina bien en `main`.
 
 ```text
 push a main (frontend/**)          →  Front · Build             →  Front · Deploy (Amplify)
 push a cualquier rama (src/**, …)  →  Back · Build              →  Back · Deploy (ECS)  (solo si es main)
 push a cualquier rama (ms-…/**)    →  MS Notificaciones · Build    (sin deploy: los levanta la EC2)
                                    →  MS Rabbit Admin · Build
+                                   →  MS Analitica · Build         (sin deploy ni imagen Docker todavía)
 ```
 
 Los pull requests a `main` ejecutan solo los builds: nunca despliegan.
@@ -66,6 +67,13 @@ Hace lo mismo que `scripts/publicar-ecs.ps1`:
 - **Resultado:** el artifact `ms-rabbit-admin-jar`, con `ms-rabbit-admin-0.0.1-SNAPSHOT.jar`. Se guarda 7 días.
 
 **Estos dos no tienen deploy en GitHub Actions.** En la nube los levanta la EC2 con `docker compose -f docker-compose.yml -f docker-compose.cloud.yml up -d --build` (`infra/ec2-rabbitmq.tf`), que construye las imágenes en la propia máquina a partir de la rama `rama_repo`. Los builds de CI aseguran que esa construcción no va a fallar.
+
+### MS Analitica · Build — `ms-analitica-build.yml`
+- **Se dispara con:** push a **cualquier rama**, o pull request a `main`, que cambie `ms-analitica/**` o el propio workflow; también a mano.
+- **Pasos** (dentro de `ms-analitica/`): Java 21 Temurin con caché de Maven → `chmod +x mvnw` → `./mvnw -B verify`. **Sin `docker build`**: ms-analitica todavía no tiene Dockerfile.
+- Los tests no necesitan Kafka: el listener no arranca (`spring.kafka.listener.auto-startup=false`) y la conexión a los brokers se abre recién al consumir.
+- **Resultado:** el artifact `ms-analitica-jar`, con `ms-analitica-0.0.1-SNAPSHOT.jar`. Se guarda 7 días.
+- **No tiene deploy:** por ahora se ejecuta solo en local, junto al cluster Kafka de `kafka/docker-compose.yml`.
 
 ### Reglas comunes
 - **Credenciales:** solo por *secrets*. Los ids van solo en *variables* del repositorio (`vars.*`); no hay nada escrito a mano en los workflows.
