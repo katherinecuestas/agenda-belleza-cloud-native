@@ -5,6 +5,7 @@ import com.belleza.reservas.dto.CitaResponse;
 import com.belleza.reservas.dto.ResolucionRequest;
 import com.belleza.reservas.exception.ReglaNegocioException;
 import com.belleza.reservas.mensajeria.CitaEvento;
+import com.belleza.reservas.mensajeria.CitaHistorialPublicador;
 import com.belleza.reservas.mensajeria.TipoEventoCita;
 import com.belleza.reservas.model.Cita;
 import com.belleza.reservas.model.Especialista;
@@ -57,6 +58,8 @@ class CitaServiceTest {
     private EspecialistaRepository especialistaRepository;
     @Mock
     private ApplicationEventPublisher eventos;
+    @Mock
+    private CitaHistorialPublicador historialPublicador; // Kafka: mock, no necesita brokers
 
     @InjectMocks
     private CitaService citaService;

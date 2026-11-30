@@ -6,6 +6,7 @@ import com.belleza.reservas.dto.ResolucionRequest;
 import com.belleza.reservas.exception.RecursoNoEncontradoException;
 import com.belleza.reservas.exception.ReglaNegocioException;
 import com.belleza.reservas.mensajeria.CitaEvento;
+import com.belleza.reservas.mensajeria.CitaHistorialPublicador;
 import com.belleza.reservas.mensajeria.TipoEventoCita;
 import com.belleza.reservas.model.Cita;
 import com.belleza.reservas.model.Especialista;
@@ -32,15 +33,19 @@ public class CitaService {
     private final EspecialistaRepository especialistaRepository;
     // Solo eventos de Spring: el service no sabe que existe RabbitMQ (ver mensajeria/CitaEventoPublicador)
     private final ApplicationEventPublisher eventos;
+    // Kafka: historial de cada cita (salon.citas.historial). Envía después del commit
+    private final CitaHistorialPublicador historialPublicador;
 
     public CitaService(CitaRepository citaRepository,
             ServicioRepository servicioRepository,
             EspecialistaRepository especialistaRepository,
-            ApplicationEventPublisher eventos) {
+            ApplicationEventPublisher eventos,
+            CitaHistorialPublicador historialPublicador) {
         this.citaRepository = citaRepository;
         this.servicioRepository = servicioRepository;
         this.especialistaRepository = especialistaRepository;
         this.eventos = eventos;
+        this.historialPublicador = historialPublicador;
     }
 
     // ───────────── SOLICITANTE (cliente) ─────────────
@@ -63,6 +68,7 @@ public class CitaService {
 
         Cita guardada = citaRepository.save(cita);
         eventos.publishEvent(CitaEvento.de(TipoEventoCita.CREADA, guardada));
+        historialPublicador.publicar(TipoEventoCita.CREADA, guardada); // Kafka: historial
         return CitaResponse.from(guardada);
     }
 
@@ -105,6 +111,7 @@ public class CitaService {
         exigirPendiente(cita);
         cita.setEstado(EstadoCita.CANCELADA);
         eventos.publishEvent(CitaEvento.de(TipoEventoCita.CANCELADA, cita));
+        historialPublicador.publicar(TipoEventoCita.CANCELADA, cita); // Kafka: historial
         return CitaResponse.from(cita);
     }
 
@@ -131,8 +138,9 @@ public class CitaService {
 
         cita.setEstado(req.aprobar() ? EstadoCita.APROBADA : EstadoCita.RECHAZADA);
         cita.setComentarioAprobador(req.comentario());
-        eventos.publishEvent(CitaEvento.de(
-                req.aprobar() ? TipoEventoCita.APROBADA : TipoEventoCita.RECHAZADA, cita));
+        TipoEventoCita tipo = req.aprobar() ? TipoEventoCita.APROBADA : TipoEventoCita.RECHAZADA;
+        eventos.publishEvent(CitaEvento.de(tipo, cita));
+        historialPublicador.publicar(tipo, cita); // Kafka: historial
         return CitaResponse.from(cita);
     }
 
