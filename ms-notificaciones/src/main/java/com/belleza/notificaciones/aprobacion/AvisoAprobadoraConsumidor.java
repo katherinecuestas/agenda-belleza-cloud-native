@@ -52,6 +52,7 @@ public class AvisoAprobadoraConsumidor {
      * - tag: identifica el mensaje en basicAck() / basicNack()
      * - simularFallo: header opcional para la demo de errores
      */
+    // ③ TOMA: escucha salon.aprobaciones y recibe el mensaje
     @RabbitListener(queues = "${salon.mensajeria.colas.aprobaciones}",
             containerFactory = CitasRabbitConfig.FACTORY_CITAS)
     public void recibir(CitaEvento evento, Channel channel,

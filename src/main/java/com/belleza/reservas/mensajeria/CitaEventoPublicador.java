@@ -14,7 +14,8 @@ import java.util.Map;
 
 /**
  * Productor (Sender) - Envía mensajes a los exchanges
- * 'salon.citas.eventos' (todos los eventos) y 'salon.citas.directo' (solo cita.creada)
+ * 'salon.citas.eventos' (todos los eventos) y 'salon.citas.directo' (solo
+ * cita.creada)
  *
  * Basado en:
  * https://www.rabbitmq.com/tutorials/tutorial-one-spring-amqp
@@ -63,12 +64,13 @@ public class CitaEventoPublicador {
      *
      * AFTER_COMMIT: se ejecuta solo cuando la cita ya quedó guardada
      */
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    // ① PUBLICA (paso b): se ejecuta SOLO después de guardar la cita (AFTER_COMMIT)
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT) // solo si la cita YA se guardó
     public void publicar(CitaEvento evento) {
-        String routingKey = routingKeys.get(evento.tipo());
-        publicarEn(exchangeEventos, routingKey, evento);
+        String routingKey = routingKeys.get(evento.tipo());// CREADA → "cita.creada"
+        publicarEn(exchangeEventos, routingKey, evento);// SIEMPRE al TOPIC (salon.citas.eventos)
         if (evento.tipo() == TipoEventoCita.CREADA) {
-            publicarEn(exchangeDirecto, routingKey, evento);
+            publicarEn(exchangeDirecto, routingKey, evento);// SOLO si es nueva → al DIRECT (salon.citas.directo)
         }
     }
 
@@ -86,7 +88,9 @@ public class CitaEventoPublicador {
         try {
             // Enviar el mensaje al exchange
             // convertAndSend(): Convierte el objeto Java a JSON y lo envía a RabbitMQ
-            rabbitTemplate.convertAndSend(exchange, routingKey, evento,
+            // Pone la etiqueta y envía el mensaje con persistencia y el id del evento para
+            // que el consumidor pueda ignorar duplicados
+            rabbitTemplate.convertAndSend(exchange, routingKey, evento, // ① PUBLICA (paso c): AQUÍ se envía el mensaje al exchange con su routing key
                     mensaje -> {
                         // Mensaje persistente: sobrevive si RabbitMQ se reinicia
                         mensaje.getMessageProperties().setDeliveryMode(MessageDeliveryMode.PERSISTENT);

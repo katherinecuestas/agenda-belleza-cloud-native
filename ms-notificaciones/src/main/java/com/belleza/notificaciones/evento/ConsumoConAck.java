@@ -77,7 +77,7 @@ public class ConsumoConAck {
             registro.marcarProcesado(cola, evento.eventoId());
             // Confirmación manual del mensaje (si usas manual acks)
             // basicAck(): Confirma que el mensaje fue procesado exitosamente
-            channel.basicAck(tag, false);
+            channel.basicAck(tag, false); // ③ TOMA: confirma a RabbitMQ que lo procesó (ACK) → se borra de la cola
 
         } catch (ErrorTransitorio e) {
             log.warn("[{}] agotados {} reintentos eventoId={} cita={}: {} -> NACK sin reencolar, va a la DLQ",

@@ -30,7 +30,8 @@ public class CitaService {
     private final CitaRepository citaRepository;
     private final ServicioRepository servicioRepository;
     private final EspecialistaRepository especialistaRepository;
-    // Solo eventos de Spring: el service no sabe que existe RabbitMQ (ver mensajeria/CitaEventoPublicador)
+    // Solo eventos de Spring: el service no sabe que existe RabbitMQ (ver
+    // mensajeria/CitaEventoPublicador)
     private final ApplicationEventPublisher eventos;
 
     public CitaService(CitaRepository citaRepository,
@@ -60,9 +61,10 @@ public class CitaService {
         cita.setInicio(req.inicio());
         cita.setFin(fin);
         cita.setNotasCliente(req.notasCliente());
-
+        // guarda la cita y publica el evento de cita creada para que otros servicios
+        // puedan reaccionar a ello
         Cita guardada = citaRepository.save(cita);
-        eventos.publishEvent(CitaEvento.de(TipoEventoCita.CREADA, guardada));
+        eventos.publishEvent(CitaEvento.de(TipoEventoCita.CREADA, guardada)); // ① PUBLICA (paso a): la cita ya se guardó; avisa "se creó una cita" (no conoce RabbitMQ)
         return CitaResponse.from(guardada);
     }
 

@@ -79,6 +79,7 @@ public class CitasRabbitConfig {
      */
     @Bean
     public DirectExchange deadLetterExchange() {
+        // DLX: el "clasificador" de mensajes muertos; es DIRECT para mandar cada uno a SU DLQ
         return new DirectExchange(dlx, true, false);
     }
 
@@ -92,10 +93,10 @@ public class CitasRabbitConfig {
      * durable=true: sobrevive si RabbitMQ se reinicia
      * (En producción, normalmente usarías durable=true)
      */
-    @Bean
+    @Bean // spring crea esta cola al iniciar la app
     public Queue notificacionesQueue(@Value("${salon.mensajeria.colas.notificaciones}") String nombre,
             @Value("${salon.mensajeria.dlx.routing.notificaciones}") String routingDlx) {
-        return colaPrincipal(nombre, routingDlx);
+        return colaPrincipal(nombre, routingDlx); // usa el molde con ese nombre
     }
 
     /**
@@ -138,13 +139,13 @@ public class CitasRabbitConfig {
      * - maxLength: cantidad máxima de mensajes en la cola
      */
     private Queue colaPrincipal(String nombre, String routingDlx) {
-        return QueueBuilder.durable(nombre)
-                .quorum()
-                .deadLetterExchange(dlx)
-                .deadLetterRoutingKey(routingDlx)
-                .ttl(ttlColaMs)
-                .maxLength(maxLength)
-                .build();
+        return QueueBuilder.durable(nombre)// durable: sobrevive si RabbitMQ se reinicia
+                .quorum()// replicada en los 3 nodos del cluster
+                .deadLetterExchange(dlx)// PASO 1: si el mensaje muere, se va a salon.citas.dlx
+                .deadLetterRoutingKey(routingDlx)// PASO 2: con esta etiqueta (ej. "aprobaciones") para elegir su DLQ
+                .ttl(ttlColaMs)// un mensaje espera maximo 5 min en la cola
+                .maxLength(maxLength)// maximo 1000 mensajes en la cola
+                .build();// construye la cola
     }
 
     /**
@@ -198,15 +199,20 @@ public class CitasRabbitConfig {
      * - ttl: guarda cada mensaje fallido 24 h
      */
     private Queue dlq(String nombre) {
-        return QueueBuilder.durable(nombre).quorum().ttl(ttlDlqMs).build();
+        // Crea la DLQ (el casillero). La DLQ NO tiene DLX: es el destino final
+        return QueueBuilder.durable(nombre).quorum()
+                .ttl(ttlDlqMs)
+                .build();
     }
 
     /**
      * Bindings: enlazan cada cola con su exchange y su routing key
-     * - salon.notificaciones  <- salon.citas.eventos  con "cita.*" (todos los eventos)
-     * - salon.comprobantes    <- salon.citas.eventos  con "cita.aprobada"
-     * - salon.aprobaciones    <- salon.citas.directo  con "cita.creada"
+     * - salon.notificaciones <- salon.citas.eventos con "cita.*" (todos los
+     * eventos)
+     * - salon.comprobantes <- salon.citas.eventos con "cita.aprobada"
+     * - salon.aprobaciones <- salon.citas.directo con "cita.creada"
      */
+    // ② ENCOLA: estas son las REGLAS; RabbitMQ (no este código) mete el mensaje en la cola que calza
     @Bean
     public Declarables bindingsCitas(DirectExchange citasExchange,
             TopicExchange eventosExchange,
@@ -225,9 +231,12 @@ public class CitasRabbitConfig {
     /**
      * Bindings de las DLQ: enlazan cada DLQ con salon.citas.dlx
      * - salon.notificaciones.dlq <- "notificaciones"
-     * - salon.comprobantes.dlq   <- "comprobantes"
-     * - salon.aprobaciones.dlq   <- "aprobaciones"
+     * - salon.comprobantes.dlq <- "comprobantes"
+     * - salon.aprobaciones.dlq <- "aprobaciones"
      */
+    // Camino de un mensaje muerto:
+    // cola principal (pone etiqueta) -> salon.citas.dlx (DIRECT) -> busca la regla con esa etiqueta -> su DLQ
+    // Luego DlqConsumidor lo lee y escribe el log [DLQ]
     @Bean
     public Declarables bindingsDlq(DirectExchange deadLetterExchange,
             Queue notificacionesDlq,
@@ -237,17 +246,18 @@ public class CitasRabbitConfig {
             @Value("${salon.mensajeria.dlx.routing.comprobantes}") String comprobantes,
             @Value("${salon.mensajeria.dlx.routing.aprobaciones}") String aprobaciones) {
         return new Declarables(
-                BindingBuilder.bind(notificacionesDlq).to(deadLetterExchange).with(notificaciones),
-                BindingBuilder.bind(comprobantesDlq).to(deadLetterExchange).with(comprobantes),
-                BindingBuilder.bind(aprobacionesDlq).to(deadLetterExchange).with(aprobaciones));
+                BindingBuilder.bind(notificacionesDlq).to(deadLetterExchange).with(notificaciones), // PASO 3: etiqueta "notificaciones" -> salon.notificaciones.dlq
+                BindingBuilder.bind(comprobantesDlq).to(deadLetterExchange).with(comprobantes), // PASO 3: etiqueta "comprobantes"   -> salon.comprobantes.dlq
+                BindingBuilder.bind(aprobacionesDlq).to(deadLetterExchange).with(aprobaciones)); // PASO 3: etiqueta "aprobaciones"   -> salon.aprobaciones.dlq
     }
 
     /**
      * Listener de los consumidores de citas
      *
-     * - JacksonJsonMessageConverter: Spring AMQP deserializa automáticamente el mensaje
-     * - acknowledge-mode: manual  # Confirmación manual
-     * - prefetch: 1               # Procesar 1 mensaje a la vez
+     * - JacksonJsonMessageConverter: Spring AMQP deserializa automáticamente el
+     * mensaje
+     * - acknowledge-mode: manual # Confirmación manual
+     * - prefetch: 1 # Procesar 1 mensaje a la vez
      */
     @Bean(FACTORY_CITAS)
     public SimpleRabbitListenerContainerFactory citasListenerFactory(
@@ -264,9 +274,9 @@ public class CitasRabbitConfig {
      * Listener del consumidor de las DLQ
      *
      * - SimpleMessageConverter: recibe el mensaje sin convertir a JSON,
-     *   así también registra los mensajes con JSON inválido
-     * - acknowledge-mode: manual  # Confirmación manual
-     * - prefetch: 1               # Procesar 1 mensaje a la vez
+     * así también registra los mensajes con JSON inválido
+     * - acknowledge-mode: manual # Confirmación manual
+     * - prefetch: 1 # Procesar 1 mensaje a la vez
      */
     @Bean(FACTORY_DLQ)
     public SimpleRabbitListenerContainerFactory dlqListenerFactory(

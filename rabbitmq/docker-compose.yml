@@ -6,7 +6,7 @@
 
 # Configuración común de los 3 nodos
 x-nodo: &nodo
-  image: rabbitmq:4-management
+  image: rabbitmq:4-management #la imagen oficial de RabbitMQ,la última versión 4.x,incluye el panel web (localhost:15672)
   environment:
     # Usuario y contraseña (desde rabbitmq/.env)
     RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?Falta RABBITMQ_USER en rabbitmq/.env}
@@ -28,7 +28,7 @@ x-nodo: &nodo
 services:
   rabbitmq-1:
     <<: *nodo
-    hostname: rabbitmq-1
+    hostname: rabbitmq-1 #el NOMBRE (nodo) del cluster, no puede repetirse
     container_name: rabbitmq-salon-1
     ports:
       - "5672:5672" # AMQP Protocol Port

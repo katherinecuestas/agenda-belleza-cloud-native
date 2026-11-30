@@ -66,7 +66,7 @@ public class RabbitAdminService {
         }
         Queue cola = builder.build();
 
-        ejecutar("crear la cola '" + req.nombre() + "'", () -> admin.declareQueue(cola));
+        ejecutar("crear la cola '" + req.nombre() + "'", () -> admin.declareQueue(cola)); // AQUÍ SE CREA LA COLA en RabbitMQ (forma 2: en tiempo de ejecución, por REST)
         return infoCola(req.nombre());
     }
 
@@ -107,7 +107,7 @@ public class RabbitAdminService {
             case HEADERS -> new HeadersExchange(req.nombre(), durable, false);
         };
         ejecutar("crear el exchange '" + req.nombre() + "'", () -> {
-            admin.declareExchange(exchange);
+            admin.declareExchange(exchange); // AQUÍ SE CREA EL EXCHANGE en RabbitMQ
             return null;
         });
         return new ExchangeResponse(req.nombre(), req.tipo(), durable);
@@ -126,7 +126,7 @@ public class RabbitAdminService {
         infoCola(req.cola());
         ejecutar("enlazar '" + req.exchange() + "' con '" + req.cola() + "'",
                 () -> {
-                    admin.declareBinding(binding(req));
+                    admin.declareBinding(binding(req)); // AQUÍ SE CREA EL BINDING (une exchange + cola + routing key)
                     return null;
                 });
         return req;
