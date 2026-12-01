@@ -114,6 +114,122 @@ flowchart LR
 
 ---
 
+## Kafka (EP5)
+
+Kafka funciona **en paralelo** a RabbitMQ: ms-reservas publica cada cambio de una cita en los dos brokers. RabbitMQ sigue a cargo de las notificaciones, y Kafka guarda el **historial** de cada cita para la analítica. Un broker apagado no afecta al otro: la verificación final con los dos arriba no dio ningún `Connection refused`.
+
+### Flujo
+
+```text
+                       ┌──────────────────────── RabbitMQ (EP4, sin cambios) ──► ms-notificaciones
+                       │
+ ms-reservas (8080) ───┤ key = citaId · headers: correlationId, __TypeId__
+ crear / cancelar /    │ acks=all + idempotencia · envío afterCommit
+ aprobar / rechazar    ▼
+                ┌───────────────────────────┐
+                │  salon.citas.historial    │  delete · 7 días · 3 particiones · RF 3
+                └─────────────┬─────────────┘
+          ┌───────────────────┴────────────────────┐
+          ▼                                        ▼
+ ms-analitica (8083)                      ms-analitica (8083)
+ @KafkaListener · grupo "analitica"       Kafka Streams · app "salon-pipeline-app"
+ @Valid · idempotencia (H2) · MDC         filter → mapValues
+          │ falla definitiva                       │
+          ▼                                        ▼
+ ┌───────────────────────────┐            ┌───────────────────────────┐
+ │ salon.citas.historial.DLT │            │ salon.citas.estado-actual │  compact: último estado por cita
+ └───────────────────────────┘            └───────────────────────────┘
+
+ ms-kafka-admin (8084) ──► AdminClient: tópicos, configs, particiones y consumer groups con LAG
+ Kafka UI (8090)       ──► la misma información, en el navegador
+```
+
+### Tópicos
+
+Se crean con [kafka/crear-topicos.ps1](kafka/crear-topicos.ps1) (o `.sh`). `auto.create.topics.enable=false`: ningún tópico se crea por accidente.
+
+| Tópico | Particiones | RF | cleanup.policy | Retención | min.insync | Key |
+|---|---|---|---|---|---|---|
+| `salon.citas.historial` | 3 | 3 | `delete` | `retention.ms` = 7 días | 2 | id de la cita |
+| `salon.citas.estado-actual` | 3 | 3 | `compact` | el último valor de cada key | 2 | id de la cita |
+| `salon.citas.historial.DLT` | 3 | 3 | `delete` | la del broker (7 días / 50 MB) | 2 | la del mensaje original |
+| `salon.pruebas.carga` | 3 | 3 | `delete` | la del broker (7 días / 50 MB) | — | `sensor-0` a `sensor-4` |
+
+- **RF 3 con `min.insync.replicas=2` y `acks=all`:** se tolera la caída de 1 broker sin perder mensajes (guía 3.3.1).
+- **Key = id de la cita:** todos los eventos de una cita caen en la misma partición y en orden. En el tópico compact queda una "fila" por cita.
+
+### Microservicios y puertos
+
+| Servicio | Puerto | Rol en Kafka |
+|---|---|---|
+| ms-reservas | 8080 | **Productor** del historial ([CitaHistorialPublicador](src/main/java/com/belleza/reservas/mensajeria/CitaHistorialPublicador.java)) |
+| ms-notificaciones | 8081 | — (solo RabbitMQ) |
+| ms-rabbit-admin | 8082 | — (solo RabbitMQ) |
+| [ms-analitica](ms-analitica) | 8083 | **Consumidor** (`@KafkaListener`) y pipeline de **Kafka Streams** |
+| [ms-kafka-admin](ms-kafka-admin) | 8084 | API REST de administración con el `AdminClient` |
+| Kafka UI | 8090 | Interfaz web del cluster |
+| Brokers | 9092, 9093, 9094 | Desde tu PC. Dentro de Docker: `kafka-N:29092` |
+
+### Cómo levantar todo en local (PowerShell)
+
+```powershell
+# 1. Cluster Kafka: ZooKeeper + 3 brokers + Kafka UI
+cd kafka
+docker compose up -d
+docker compose ps                  # deben quedar 5 contenedores "Up"
+# Si un broker queda "Exited" con NodeExistsException (pasa al reiniciar el PC: ZooKeeper
+# todavía recuerda la sesión vieja del broker), espera 1 minuto y repite: docker compose up -d
+
+# 2. Tópicos (se puede ejecutar varias veces: --if-not-exists)
+.\crear-topicos.ps1
+
+# 3. (Opcional) RabbitMQ, para ver los dos brokers a la vez
+cd ..\rabbitmq
+docker compose up -d
+
+# 4. ms-analitica (consumidor + Kafka Streams)
+cd ..\ms-analitica
+.\mvnw.cmd spring-boot:run
+
+# 5. ms-kafka-admin, en otra terminal (sin token SOLO para probar en local)
+cd ..\ms-kafka-admin
+$env:SPRING_PROFILES_ACTIVE="local-sin-seguridad"; .\mvnw.cmd spring-boot:run
+
+# 6. Producir eventos reales sin Cognito ni PostgreSQL: crea y aprueba la cita 1 (H2 + token simulado)
+cd ..
+.\mvnw.cmd test "-Dtest=KafkaHistorialManualIT" "-Dsurefire.failIfNoSpecifiedTests=false"
+
+# 7. Ver los mensajes en Kafka UI: http://localhost:8090 → Topics
+```
+
+### Qué guía cubre cada parte
+
+| Guía | Qué se hizo | Dónde |
+|---|---|---|
+| **3.2.1** Productor y consumidor | docker-compose con 3 brokers, tópicos, productor en ms-reservas, `@KafkaListener` en ms-analitica | [kafka/](kafka), [CitaHistorialPublicador](src/main/java/com/belleza/reservas/mensajeria/CitaHistorialPublicador.java), [CitaHistorialConsumidor](ms-analitica/src/main/java/com/belleza/analitica/historial/CitaHistorialConsumidor.java) |
+| **3.2.2** Kafka Streams | Pipeline historial → `filter` → `mapValues` → estado-actual | [PipelineTopology](ms-analitica/src/main/java/com/belleza/analitica/streams/PipelineTopology.java) |
+| **3.3.1** Replicación y consumer groups | RF 3, `min.insync.replicas=2`, `acks=all`, idempotencia, LAG | [crear-topicos.ps1](kafka/crear-topicos.ps1), [application.properties](src/main/resources/application.properties) |
+| **3.3.2** Tuning y carga | batch 32KB, `linger.ms` 20, snappy, retención del broker, prueba de carga con `SlowConsumer` | [carga/](ms-analitica/src/main/java/com/belleza/analitica/carga), [docker-compose.yml](kafka/docker-compose.yml) |
+| **3.3.3** Manejo de errores | `@Valid`, `ErrorHandlingDeserializer`, `ExponentialBackOff` (1 s, 2 s, 4 s), DLT, idempotencia con `processed_messages`, correlation ID en el MDC | [KafkaErrorConfig](ms-analitica/src/main/java/com/belleza/analitica/config/KafkaErrorConfig.java), [ProcesadorHistorial](ms-analitica/src/main/java/com/belleza/analitica/historial/ProcesadorHistorial.java) |
+
+**Diferencias con las guías por usar Spring Boot 4** (comprobadas en los jars de `spring-kafka 4.1.1` y `kafka-streams 4.2.1`):
+- **`spring-boot-starter-kafka`** en vez de `spring-kafka` solo: en Spring Boot 4 la autoconfiguración de Kafka está en un módulo aparte. Sin el starter, las propiedades `spring.kafka.*` se ignoran.
+- **`JacksonJsonSerializer`, `JacksonJsonDeserializer` y `JacksonJsonSerde`** en vez de `JsonSerializer`, `JsonDeserializer` y `JsonSerde`: los de la guía están deprecados (`forRemoval`) y usan Jackson 2; los nuevos usan Jackson 3, el de Spring Boot 4.
+- **`deserialization.exception.handler`** en vez de `default.deserialization.exception.handler`, que está deprecada en Kafka Streams 4.
+- **`--bootstrap-server kafka-1:29092`** en los scripts, en vez de `localhost:9092`: con 3 brokers, dentro del contenedor `localhost:9093` y `localhost:9094` no existen.
+- **Trusted packages** limitados a los paquetes de ms-analitica, en vez de `"*"`.
+
+### Demos
+
+| Demo | Cómo se corre | Qué se ve |
+|---|---|---|
+| **Prueba de carga** (3.3.2) | ms-analitica con `--spring.profiles.active=carga` y luego `curl -X POST "http://localhost:8083/api/carga?cantidad=5000"` | 5000 mensajes en ~0,5 s. El LAG de `carga-lento` baja a ~65 msg/s: `kafka-consumer-groups --describe --group carga-lento` |
+| **Manejo de errores** (3.3.3) | ms-analitica con `--spring.profiles.active=demo-errores`. Se envían mensajes con `kafka-console-producer` (`parse.key=true`, `parse.headers=true`) | Válido → procesado. Repetido → "duplicado, se ignora". Inválido o JSON roto → DLT sin reintentos. `tipo: "SIMULAR_FALLO"` → 3 reintentos (1 s, 2 s, 4 s) y luego DLT. Los headers `kafka_dlt-*` explican el error |
+| **Consumer groups** (3.3.1) | Dos instancias: `java -jar ms-analitica.jar --server.port=8083` y `--server.port=8084` (con ms-kafka-admin detenido: también usa el 8084). Para que no compartan carpeta, cada una lleva su propio `--spring.kafka.streams.state-dir` | Las 3 particiones se reparten entre las 2 instancias ("partitions assigned/revoked"). Al detener una, la otra recupera las 3 |
+| **ms-kafka-admin** | Perfil `local-sin-seguridad` y los ejemplos curl de su [README](ms-kafka-admin/README.md) | Crear, consultar, modificar y borrar tópicos; aumentar particiones (bajar → 400); `__consumer_offsets` → 409; LAG por partición, igual que `kafka-consumer-groups` |
+
+---
+
 ## Seguridad
 
 | Capa | Qué hace | Dónde |
