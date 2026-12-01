@@ -4,6 +4,8 @@
 # --if-not-exists: se puede ejecutar varias veces sin error
 # 3 particiones: hasta 3 consumidores de un grupo en paralelo (guía 3.3.1)
 # Réplica 3: una copia en cada broker (guía 3.3.1)
+# min.insync.replicas=2: con RF=3 y min.insync=2, se tolera la caída de 1 broker sin perder mensajes (guía 3.3.1)
+#   (con acks=all, el productor solo recibe OK si al menos 2 réplicas tienen el mensaje)
 # Key de los mensajes = id de la cita: mismo orden por cita y una "fila" por cita en el compact
 
 # Si un comando falla, el script se detiene
@@ -16,14 +18,16 @@ docker exec kafka-1 kafka-topics --create --if-not-exists \
     --topic salon.citas.historial \
     --bootstrap-server kafka-1:29092 \
     --partitions 3 --replication-factor 3 \
-    --config cleanup.policy=delete --config retention.ms=604800000
+    --config cleanup.policy=delete --config retention.ms=604800000 \
+    --config min.insync.replicas=2
 
 # Tópico 2: estado actual de cada cita. compact: guarda solo el último valor de cada key (guía 3.3.1)
 docker exec kafka-1 kafka-topics --create --if-not-exists \
     --topic salon.citas.estado-actual \
     --bootstrap-server kafka-1:29092 \
     --partitions 3 --replication-factor 3 \
-    --config cleanup.policy=compact
+    --config cleanup.policy=compact \
+    --config min.insync.replicas=2
 
 # Verificar: particiones, líder, réplicas e ISR de cada tópico (guía 3.2.1)
 docker exec kafka-1 kafka-topics --describe --topic salon.citas.historial --bootstrap-server kafka-1:29092
