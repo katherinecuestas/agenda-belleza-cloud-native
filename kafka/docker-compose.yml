@@ -45,6 +45,14 @@ services:
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
       # Limita la RAM de la JVM del broker
       KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+      # Retención por defecto del broker (guía 3.3.2). El tópico historial tiene su propio
+      # retention.ms y manda sobre este; estos valores aplican a los tópicos sin config propia
+      # 168 horas = 7 días
+      KAFKA_LOG_RETENTION_HOURS: 168
+      # 52428800 bytes = 50MB por partición (lo que se pase primero: tiempo o tamaño)
+      KAFKA_LOG_RETENTION_BYTES: 52428800
+      # Cada 60 s el broker revisa qué segmentos viejos puede borrar
+      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: 60000
 
   # Kafka Broker 2: misma configuración, con ID 2 y puerto externo 9093
   kafka-2:
@@ -65,6 +73,10 @@ services:
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
       KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+      # Retención por defecto del broker (ver kafka-1)
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_LOG_RETENTION_BYTES: 52428800
+      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: 60000
 
   # Kafka Broker 3: misma configuración, con ID 3 y puerto externo 9094
   kafka-3:
@@ -85,6 +97,10 @@ services:
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
       KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+      # Retención por defecto del broker (ver kafka-1)
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_LOG_RETENTION_BYTES: 52428800
+      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: 60000
 
   # Kafka UI: Interfaz web para administrar Kafka (guía 3.2.1)
   kafka-ui:

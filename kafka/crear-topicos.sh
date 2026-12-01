@@ -29,6 +29,14 @@ docker exec kafka-1 kafka-topics --create --if-not-exists \
     --config cleanup.policy=compact \
     --config min.insync.replicas=2
 
+# Tópico 3: pruebas de carga (perfil "carga" de ms-analitica, guía 3.3.2). Sin config propia:
+# usa la retención por defecto del broker (7 días / 50MB por partición)
+docker exec kafka-1 kafka-topics --create --if-not-exists \
+    --topic salon.pruebas.carga \
+    --bootstrap-server kafka-1:29092 \
+    --partitions 3 --replication-factor 3
+
 # Verificar: particiones, líder, réplicas e ISR de cada tópico (guía 3.2.1)
 docker exec kafka-1 kafka-topics --describe --topic salon.citas.historial --bootstrap-server kafka-1:29092
 docker exec kafka-1 kafka-topics --describe --topic salon.citas.estado-actual --bootstrap-server kafka-1:29092
+docker exec kafka-1 kafka-topics --describe --topic salon.pruebas.carga --bootstrap-server kafka-1:29092
