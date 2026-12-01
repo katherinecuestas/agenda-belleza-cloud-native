@@ -1,0 +1,36 @@
+spring:
+  application:
+    name: ms-kafka-admin
+
+  # Emisor de tokens: el pool de Cognito (mismo default que ms-reservas y ms-rabbit-admin)
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: ${COGNITO_ISSUER:https://cognito-idp.us-east-1.amazonaws.com/us-east-1_7J9sFonLL}
+
+# Puerto (8080 ms-reservas, 8081 ms-notificaciones, 8082 ms-rabbit-admin, 8083 ms-analitica, 8090 Kafka UI)
+server:
+  port: 8084
+
+# La app Angular. El access token de Cognito no trae "aud": trae "client_id".
+seguridad:
+  cognito:
+    client-id: ${COGNITO_CLIENT_ID:1ofks8eshs50n011tmq7u44qes}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+
+salon:
+  kafka:
+    # bootstrap-servers - los 3 brokers: si uno está caído, el Admin se conecta a otro
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092,localhost:9093,localhost:9094}
+  admin:
+    # Tópicos del salón que esta API no deja borrar (además de los internos de Kafka y Kafka Streams)
+    protegidos:
+      - salon.citas.historial
+      - salon.citas.estado-actual
+      - salon.citas.historial.DLT

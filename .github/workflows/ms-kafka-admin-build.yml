@@ -1,0 +1,63 @@
+name: "MS Kafka Admin · Build"
+
+# Compila y prueba ms-kafka-admin (API REST para administrar Kafka con el AdminClient).
+# Sin imagen Docker todavía: ms-kafka-admin aún no tiene Dockerfile.
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "ms-kafka-admin/**"
+      - ".github/workflows/ms-kafka-admin-build.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "ms-kafka-admin/**"
+      - ".github/workflows/ms-kafka-admin-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Un build nuevo de la misma rama cancela el anterior: solo interesa el último
+concurrency:
+  group: ms-kafka-admin-build-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: ms-kafka-admin
+
+jobs:
+  build:
+    name: Tests y jar
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Descargar el código
+        uses: actions/checkout@v4
+
+      - name: Instalar Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: ms-kafka-admin/pom.xml
+
+      # Desde Windows, git puede no guardar el permiso de ejecución
+      - name: Permiso de ejecución para mvnw
+        run: chmod +x mvnw
+
+      # Los tests no necesitan Kafka ni Cognito: el Admin de Kafka es @Lazy y en los tests se mockea
+      - name: Compilar, probar y empaquetar
+        run: ./mvnw -B verify
+
+      - name: Subir el jar como artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ms-kafka-admin-jar
+          path: ms-kafka-admin/target/ms-kafka-admin-0.0.1-SNAPSHOT.jar
+          if-no-files-found: error
+          retention-days: 7

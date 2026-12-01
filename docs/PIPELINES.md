@@ -1,6 +1,6 @@
 # Pipelines de GitHub Actions · Agenda Belleza
 
-El repositorio tiene 7 workflows en `.github/workflows/`: cinco de **build** (prueban y empaquetan) y dos de **deploy** (publican en AWS). Cada deploy se dispara solo cuando su build termina bien en `main`.
+El repositorio tiene 8 workflows en `.github/workflows/`: seis de **build** (prueban y empaquetan) y dos de **deploy** (publican en AWS). Cada deploy se dispara solo cuando su build termina bien en `main`.
 
 ```text
 push a main (frontend/**)          →  Front · Build             →  Front · Deploy (Amplify)
@@ -8,6 +8,7 @@ push a cualquier rama (src/**, …)  →  Back · Build              →  Back �
 push a cualquier rama (ms-…/**)    →  MS Notificaciones · Build    (sin deploy: los levanta la EC2)
                                    →  MS Rabbit Admin · Build
                                    →  MS Analitica · Build         (sin deploy ni imagen Docker todavía)
+                                   →  MS Kafka Admin · Build       (sin deploy ni imagen Docker todavía)
 ```
 
 Los pull requests a `main` ejecutan solo los builds: nunca despliegan.
@@ -73,6 +74,13 @@ Hace lo mismo que `scripts/publicar-ecs.ps1`:
 - **Pasos** (dentro de `ms-analitica/`): Java 21 Temurin con caché de Maven → `chmod +x mvnw` → `./mvnw -B verify`. **Sin `docker build`**: ms-analitica todavía no tiene Dockerfile.
 - Los tests no necesitan Kafka: el listener no arranca (`spring.kafka.listener.auto-startup=false`) y la conexión a los brokers se abre recién al consumir.
 - **Resultado:** el artifact `ms-analitica-jar`, con `ms-analitica-0.0.1-SNAPSHOT.jar`. Se guarda 7 días.
+- **No tiene deploy:** por ahora se ejecuta solo en local, junto al cluster Kafka de `kafka/docker-compose.yml`.
+
+### MS Kafka Admin · Build — `ms-kafka-admin-build.yml`
+- **Se dispara con:** push a **cualquier rama**, o pull request a `main`, que cambie `ms-kafka-admin/**` o el propio workflow; también a mano.
+- **Pasos** (dentro de `ms-kafka-admin/`): los mismos que MS Analitica · Build. **Sin `docker build`**: ms-kafka-admin todavía no tiene Dockerfile.
+- Los tests no necesitan Kafka ni Cognito: el `Admin` de Kafka es `@Lazy` (se crea recién en la primera operación), en los tests del servicio se mockea, y el token se simula con `jwt()` de spring-security-test.
+- **Resultado:** el artifact `ms-kafka-admin-jar`, con `ms-kafka-admin-0.0.1-SNAPSHOT.jar`. Se guarda 7 días.
 - **No tiene deploy:** por ahora se ejecuta solo en local, junto al cluster Kafka de `kafka/docker-compose.yml`.
 
 ### Reglas comunes
