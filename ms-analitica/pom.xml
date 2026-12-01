@@ -25,6 +25,11 @@
 			<groupId>org.springframework.boot</groupId>
 			<artifactId>spring-boot-starter-kafka</artifactId>
 		</dependency>
+		<!-- Kafka Streams: pipeline historial -> estado-actual (guía 3.2.2). Sin versión: la maneja Spring Boot -->
+		<dependency>
+			<groupId>org.apache.kafka</groupId>
+			<artifactId>kafka-streams</artifactId>
+		</dependency>
 		<!-- Servidor web: la app escucha en server.port (8083) -->
 		<dependency>
 			<groupId>org.springframework.boot</groupId>
