@@ -40,6 +40,21 @@
 			<groupId>org.springframework.boot</groupId>
 			<artifactId>spring-boot-starter-actuator</artifactId>
 		</dependency>
+		<!-- Validación JSR-380 (@NotNull, @NotBlank, @Valid): primera línea de defensa (guía 3.3.3) -->
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-validation</artifactId>
+		</dependency>
+		<!-- JPA + H2: tabla processed_messages para la idempotencia del consumidor (guía 3.3.3) -->
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-data-jpa</artifactId>
+		</dependency>
+		<dependency>
+			<groupId>com.h2database</groupId>
+			<artifactId>h2</artifactId>
+			<scope>runtime</scope>
+		</dependency>
 		<!-- @Data, @AllArgsConstructor, @NoArgsConstructor en el DTO -->
 		<dependency>
 			<groupId>org.projectlombok</groupId>

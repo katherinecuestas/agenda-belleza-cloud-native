@@ -1,6 +1,7 @@
 package com.belleza.reservas.mensajeria;
 
 import com.belleza.reservas.model.Cita;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -8,6 +9,9 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+
+import java.nio.charset.StandardCharsets;
+import java.util.UUID;
 
 /**
  * Productor Kafka: envía el historial de cada cita al tópico 'salon.citas.historial' (guía 3.2.2).
@@ -17,6 +21,9 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public class CitaHistorialPublicador {
 
     private static final Logger log = LoggerFactory.getLogger(CitaHistorialPublicador.class);
+
+    // Header con el id de correlación: el consumidor lo pone en sus logs (MDC) para seguir el mensaje (guía 3.3.3)
+    public static final String HEADER_CORRELATION_ID = "correlationId";
 
     // KafkaTemplate: la clase de Spring Kafka para enviar mensajes (guía 3.2.2)
     private final KafkaTemplate<String, CitaHistorialEvento> kafkaTemplate;
@@ -32,6 +39,7 @@ public class CitaHistorialPublicador {
         // El DTO se arma YA (dentro de la transacción): servicio y especialista son LAZY
         // y después del commit ya no se podrían leer de la base
         CitaHistorialEvento evento = new CitaHistorialEvento(
+                UUID.randomUUID(), // eventoId: ID único de este mensaje (idempotencia en el consumidor)
                 cita.getId(),
                 tipo,
                 cita.getClienteId(),
@@ -58,14 +66,19 @@ public class CitaHistorialPublicador {
     private void enviar(CitaHistorialEvento evento) {
         String key = String.valueOf(evento.getCitaId());
         // Key: id de la cita (para garantizar orden por cita)
-        kafkaTemplate.send(topico, key, evento)
+        ProducerRecord<String, CitaHistorialEvento> mensaje = new ProducerRecord<>(topico, key, evento);
+        // correlationId (UUID) en un header: permite seguir este mensaje en los logs de todos los servicios
+        String correlationId = UUID.randomUUID().toString();
+        mensaje.headers().add(HEADER_CORRELATION_ID, correlationId.getBytes(StandardCharsets.UTF_8));
+
+        kafkaTemplate.send(mensaje)
                 .whenComplete((resultado, error) -> {
                     if (error != null) {
-                        log.error("[KAFKA] No se pudo enviar cita {} ({}) a '{}': {}",
-                                key, evento.getTipo(), topico, error.getMessage());
+                        log.error("[KAFKA] No se pudo enviar cita {} ({}) a '{}' correlationId={}: {}",
+                                key, evento.getTipo(), topico, correlationId, error.getMessage());
                     } else {
-                        log.info("[KAFKA] Enviado cita {} ({}) a '{}' partición {} offset {}",
-                                key, evento.getTipo(), topico,
+                        log.info("[KAFKA] Enviado cita {} ({}) a '{}' correlationId={} partición {} offset {}",
+                                key, evento.getTipo(), topico, correlationId,
                                 resultado.getRecordMetadata().partition(),
                                 resultado.getRecordMetadata().offset());
                     }

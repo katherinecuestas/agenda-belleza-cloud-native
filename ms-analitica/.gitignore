@@ -7,3 +7,6 @@ target/
 
 ### VS Code ###
 .vscode/
+
+### Base H2 local (idempotencia del consumidor) ###
+data/

@@ -5,6 +5,7 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 import java.time.Instant;
+import java.util.UUID;
 
 /**
  * DTO del evento que viaja a Kafka (tópico salon.citas.historial), como JSON (guía 3.2.2).
@@ -15,7 +16,8 @@ import java.time.Instant;
 @NoArgsConstructor  // constructor vacío (lo necesita Jackson para leer el JSON)
 public class CitaHistorialEvento {
 
-    private Long citaId;            // id de la cita (también es la key del mensaje)
+    private UUID eventoId;          // ID único del mensaje: el consumidor lo usa para no procesarlo 2 veces (guía 3.3.3)
+    private Long citaId;           // id de la cita (también es la key del mensaje)
     private TipoEventoCita tipo;    // CREADA, APROBADA, RECHAZADA o CANCELADA
     private String clienta;         // clienteId: el "sub" del token de Cognito (no es el email)
     private String especialista;    // nombre de la especialista

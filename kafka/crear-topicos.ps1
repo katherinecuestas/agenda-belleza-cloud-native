@@ -40,6 +40,15 @@ docker exec kafka-1 kafka-topics --create --if-not-exists `
     --partitions 3 --replication-factor 3
 Test-Paso "crear salon.pruebas.carga"
 
+# Tópico 4: Dead Letter Topic del historial (guía 3.3.3). Aquí llegan los mensajes que fallaron
+# definitivamente (inválidos, JSON roto o error tras 3 reintentos), con headers que explican el error
+docker exec kafka-1 kafka-topics --create --if-not-exists `
+    --topic salon.citas.historial.DLT `
+    --bootstrap-server kafka-1:29092 `
+    --partitions 3 --replication-factor 3 `
+    --config min.insync.replicas=2
+Test-Paso "crear salon.citas.historial.DLT"
+
 # Verificar: particiones, líder, réplicas e ISR de cada tópico (guía 3.2.1)
 docker exec kafka-1 kafka-topics --describe --topic salon.citas.historial --bootstrap-server kafka-1:29092
 Test-Paso "describe salon.citas.historial"
@@ -47,3 +56,5 @@ docker exec kafka-1 kafka-topics --describe --topic salon.citas.estado-actual --
 Test-Paso "describe salon.citas.estado-actual"
 docker exec kafka-1 kafka-topics --describe --topic salon.pruebas.carga --bootstrap-server kafka-1:29092
 Test-Paso "describe salon.pruebas.carga"
+docker exec kafka-1 kafka-topics --describe --topic salon.citas.historial.DLT --bootstrap-server kafka-1:29092
+Test-Paso "describe salon.citas.historial.DLT"
