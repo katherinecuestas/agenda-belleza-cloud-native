@@ -33,7 +33,7 @@ public class CitaHistorialConsumidor {
     /**
      * @KafkaListener: Spring escucha el tópico y llama a este método por cada mensaje (guía 3.2.1)
      * groupId "analitica": las particiones del tópico se reparten entre las instancias de este grupo
-     * @Valid: valida el DTO con JSR-380 antes de entrar al método (Validator configurado en KafkaErrorConfig).
+     * @Valid: valida el DTO con JSR-380 antes de entrar al método (Validator configurado en KafkaRetryConfig).
      *         Si no cumple, se lanza una excepción NO reintentable y el mensaje va directo a la DLT.
      */
     @KafkaListener(topics = "${salon.kafka.topico.historial}", groupId = "analitica")

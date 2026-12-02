@@ -27,6 +27,8 @@ import org.springframework.kafka.support.serializer.DelegatingByTypeSerializer;
 import org.springframework.kafka.support.serializer.DeserializationException;
 import org.springframework.kafka.support.serializer.JacksonJsonSerializer;
 import org.springframework.messaging.handler.annotation.support.MethodArgumentNotValidException;
+import org.springframework.util.backoff.BackOff;
+import org.springframework.util.backoff.FixedBackOff;
 import org.springframework.validation.beanvalidation.SpringValidatorAdapter;
 
 import java.nio.charset.StandardCharsets;
@@ -38,20 +40,21 @@ import java.util.Map;
  * Manejo de errores del consumidor (guía 3.3.3): validación, reintentos con backoff y Dead Letter Topic.
  *
  * Camino de un mensaje que falla:
- * - Inválido (validación) o JSON roto (deserialización): NO se reintenta, nunca va a funcionar -> DLT
- * - Error transitorio (otra excepción): 3 reintentos con 1s, 2s, 4s -> si sigue fallando -> DLT
+ * - Inválido (validación), JSON roto (deserialización) o IllegalArgumentException: NO se reintenta,
+ *   nunca va a funcionar -> DLT
+ * - Error transitorio (otra excepción): 4 reintentos con 1s, 2s, 4s, 8s -> si sigue fallando -> DLT
  */
 @Configuration
-public class KafkaErrorConfig implements KafkaListenerConfigurer {
+public class KafkaRetryConfig implements KafkaListenerConfigurer {
 
-    private static final Logger log = LoggerFactory.getLogger(KafkaErrorConfig.class);
+    private static final Logger log = LoggerFactory.getLogger(KafkaRetryConfig.class);
 
     // Máximo de reintentos (además del primer intento)
-    private static final int MAX_REINTENTOS = 3;
+    private static final int MAX_REINTENTOS = 4;
 
     private final jakarta.validation.Validator validator;
 
-    public KafkaErrorConfig(jakarta.validation.Validator validator) {
+    public KafkaRetryConfig(jakarta.validation.Validator validator) {
         this.validator = validator;
     }
 
@@ -99,7 +102,7 @@ public class KafkaErrorConfig implements KafkaListenerConfigurer {
         // DLT (guía 3.3.3): el mensaje fallido va a "<tópico>.DLT", en la misma partición.
         // Header Enrichment: Spring agrega headers con la excepción, el tópico/partición/offset original, etc.
         DeadLetterPublishingRecoverer dlt = new DeadLetterPublishingRecoverer(dltKafkaTemplate,
-                (registro, error) -> new TopicPartition(registro.topic() + ".DLT", registro.partition()));
+                (record, ex) -> new TopicPartition(record.topic() + ".DLT", record.partition()));
 
         // ERROR: fallo definitivo, requiere atención (guía 3.3.3, niveles de log)
         ConsumerAwareRecordRecoverer recuperador = (registro, consumidor, error) -> {
@@ -109,18 +112,26 @@ public class KafkaErrorConfig implements KafkaListenerConfigurer {
             dlt.accept(registro, consumidor, error);
         };
 
-        // REINTENTOS con ExponentialBackOff (guía 3.3.3): espera 1s, 2s, 4s... entre intentos.
-        // Retry Storm: siempre usa Backoff. Reintentar sin esperar satura al servicio que ya está fallando.
+        // REINTENTOS (guía 3.3.3). Retry Storm: siempre usa Backoff. Reintentar sin esperar satura
+        // al servicio que ya está fallando.
         // Es un Blocking Retry: mientras espera, el hilo del consumidor no lee NINGÚN otro mensaje
         // (de ninguna de sus particiones). Se mantiene el orden por cita, pero se frena todo lo demás.
+
+        // Opción A - Fixed Backoff: 3 reintentos, 1 segundo entre cada uno
+        BackOff backOffFixed = new FixedBackOff(1000L, 3);
+
+        // Opción B - Exponential Backoff: 1s, 2s, 4s, 8s
         ExponentialBackOffWithMaxRetries backOff = new ExponentialBackOffWithMaxRetries(MAX_REINTENTOS);
         backOff.setInitialInterval(1000L);
         backOff.setMultiplier(2.0);
-        backOff.setMaxInterval(10_000L);
+        backOff.setMaxInterval(10000L); // tope: ningún intervalo pasa de 10 s
 
+        // Se usa la Opción B (como la guía); la A queda definida para comparar
         DefaultErrorHandler handler = new DefaultErrorHandler(recuperador, backOff);
 
-        // NO reintentables: un mensaje inválido o un JSON roto va a fallar siempre igual -> directo a la DLT
+        // Errores no transitorios: no tiene sentido reintentar
+        handler.addNotRetryableExceptions(IllegalArgumentException.class);
+        // Tampoco un mensaje inválido o un JSON roto: va a fallar siempre igual -> directo a la DLT
         handler.addNotRetryableExceptions(MethodArgumentNotValidException.class, DeserializationException.class);
 
         // WARN: algo falló pero se va a reintentar (guía 3.3.3, niveles de log)
@@ -138,7 +149,8 @@ public class KafkaErrorConfig implements KafkaListenerConfigurer {
     /** Las mismas reglas que addNotRetryableExceptions, para no escribir "reintentando" cuando no se reintenta. */
     private static boolean esReintentable(Throwable error) {
         for (Throwable t = error; t != null; t = t.getCause()) {
-            if (t instanceof MethodArgumentNotValidException || t instanceof DeserializationException) {
+            if (t instanceof IllegalArgumentException || t instanceof MethodArgumentNotValidException
+                    || t instanceof DeserializationException) {
                 return false;
             }
         }
