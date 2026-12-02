@@ -65,23 +65,32 @@ public class CitaHistorialPublicador {
 
     private void enviar(CitaHistorialEvento evento) {
         String key = String.valueOf(evento.getCitaId());
-        // Key: id de la cita (para garantizar orden por cita)
-        ProducerRecord<String, CitaHistorialEvento> mensaje = new ProducerRecord<>(topico, key, evento);
         // correlationId (UUID) en un header: permite seguir este mensaje en los logs de todos los servicios
         String correlationId = UUID.randomUUID().toString();
-        mensaje.headers().add(HEADER_CORRELATION_ID, correlationId.getBytes(StandardCharsets.UTF_8));
+        try {
+            // Key: id de la cita (para garantizar orden por cita)
+            ProducerRecord<String, CitaHistorialEvento> mensaje = new ProducerRecord<>(topico, key, evento);
+            mensaje.headers().add(HEADER_CORRELATION_ID, correlationId.getBytes(StandardCharsets.UTF_8));
 
-        kafkaTemplate.send(mensaje)
-                .whenComplete((resultado, error) -> {
-                    if (error != null) {
-                        log.error("[KAFKA] No se pudo enviar cita {} ({}) a '{}' correlationId={}: {}",
-                                key, evento.getTipo(), topico, correlationId, error.getMessage());
-                    } else {
-                        log.info("[KAFKA] Enviado cita {} ({}) a '{}' correlationId={} partición {} offset {}",
-                                key, evento.getTipo(), topico, correlationId,
-                                resultado.getRecordMetadata().partition(),
-                                resultado.getRecordMetadata().offset());
-                    }
-                });
+            kafkaTemplate.send(mensaje)
+                    .whenComplete((resultado, error) -> {
+                        // Error asíncrono: el broker no confirmó el mensaje
+                        if (error != null) {
+                            log.error("[KAFKA] No se pudo enviar cita {} ({}) a '{}' correlationId={}: {}",
+                                    key, evento.getTipo(), topico, correlationId, error.getMessage());
+                        } else {
+                            log.info("[KAFKA] Enviado cita {} ({}) a '{}' correlationId={} partición {} offset {}",
+                                    key, evento.getTipo(), topico, correlationId,
+                                    resultado.getRecordMetadata().partition(),
+                                    resultado.getRecordMetadata().offset());
+                        }
+                    });
+        } catch (RuntimeException e) {
+            // Error síncrono: send() falla antes de enviar (por ejemplo, Kafka no responde en max.block.ms).
+            // La cita ya está guardada (afterCommit); un fallo de Kafka no debe devolver 500 - guía 3.3.3.
+            // Igual que CitaEventoPublicador con RabbitMQ: solo se registra y la petición sigue.
+            log.error("[KAFKA] No se pudo enviar cita {} ({}) a '{}' correlationId={}: {}",
+                    key, evento.getTipo(), topico, correlationId, e.getMessage());
+        }
     }
 }
