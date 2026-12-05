@@ -3,7 +3,9 @@
 # Verificar: docker compose ps   (deben quedar 7 contenedores arriba)
 #
 # Se omite 'version' (la guía usa '3.8'): Docker Compose v2 lo marca como obsoleto y lo ignora
-# 3 brokers: factor de réplica 3 = estándar de producción, tolera la caída de 2 brokers (guía 3.3.1)
+# 3 brokers: factor de réplica 3 = estándar de producción (guía 3.3.1).
+# Con RF=3 los datos sobreviven a la caída de 2 brokers (queda 1 copia), pero con min.insync.replicas=2
+# y acks=all solo se tolera la caída de 1 broker para seguir escribiendo.
 #
 # ZooKeeper coordina el clúster: registro de brokers, elección del controller y metadata de los tópicos.
 # Los brokers son los que guardan los mensajes.
