@@ -114,17 +114,35 @@ flowchart LR
 
 ---
 
-## Kafka (EP5)
+## Mensajería con Kafka
 
-Kafka funciona **en paralelo** a RabbitMQ: ms-reservas publica cada cambio de una cita en los dos brokers. RabbitMQ sigue a cargo de las notificaciones, y Kafka guarda el **historial** de cada cita para la analítica. Un broker apagado no afecta al otro: la verificación final con los dos arriba no dio ningún `Connection refused`.
+Kafka funciona **en paralelo** a RabbitMQ: ms-reservas publica cada cambio de una cita en los dos. RabbitMQ sigue a cargo de las notificaciones. Kafka guarda el **historial** de cada cita, que alimenta la analítica y una vista con el estado actual de cada cita. Los dos son independientes: si uno está apagado, el otro sigue funcionando.
 
-### Flujo
+### Arquitectura del clúster
 
 ```text
-                       ┌──────────────────────── RabbitMQ (EP4, sin cambios) ──► ms-notificaciones
+   zookeeper-1 (2181)   zookeeper-2 (2182)   zookeeper-3 (2183)    ensemble: 1 leader + 2 followers
+          └────────────────────┼────────────────────┘             quórum = 2 de 3
+                               │ registro de brokers · elección del controller · metadata de tópicos
+          ┌────────────────────┼────────────────────┐
+     kafka-1 (9092)       kafka-2 (9093)       kafka-3 (9094)      guardan los mensajes (RF 3)
+                               │
+                        Kafka UI (8090)                            interfaz web del clúster
+```
+
+Todo está en [kafka/docker-compose.yml](kafka/docker-compose.yml): **3 ZooKeeper, 3 brokers y Kafka UI**, 7 contenedores.
+
+- **Qué hace cada uno:** ZooKeeper coordina (registra los brokers, elige el controller y guarda la metadata de los tópicos). Los brokers guardan y entregan los mensajes.
+- **Tolerancia a fallos de ZooKeeper:** el ensemble decide por mayoría. Con 3 nodos la mayoría es 2, así que **se puede caer 1 ZooKeeper** sin que el clúster se detenga. Cada broker conoce los 3 (`KAFKA_ZOOKEEPER_CONNECT`): si el suyo cae, se reconecta a otro.
+- **Tolerancia a fallos de los brokers:** cada partición tiene 3 copias (RF 3). Los datos sobreviven a la caída de 2 brokers. Pero como el productor usa `acks=all` y los tópicos `min.insync.replicas=2`, para **seguir escribiendo** solo se puede caer 1 broker: con 2 caídos, Kafka rechaza las escrituras en vez de aceptar un mensaje con una sola copia.
+
+### Flujo de los eventos
+
+```text
+                       ┌──────────────────────── RabbitMQ ──► ms-notificaciones
                        │
  ms-reservas (8080) ───┤ key = citaId · headers: correlationId, __TypeId__
- crear / cancelar /    │ acks=all + idempotencia · envío afterCommit
+ crear / cancelar /    │ acks=all + idempotencia · se envía después del commit
  aprobar / rechazar    ▼
                 ┌───────────────────────────┐
                 │  salon.citas.historial    │  delete · 7 días · 3 particiones · RF 3
@@ -141,55 +159,138 @@ Kafka funciona **en paralelo** a RabbitMQ: ms-reservas publica cada cambio de un
  └───────────────────────────┘            └───────────────────────────┘
 
  ms-kafka-admin (8084) ──► AdminClient: tópicos, configs, particiones y consumer groups con LAG
- Kafka UI (8090)       ──► la misma información, en el navegador
 ```
 
-### Clúster: 3 ZooKeeper + 3 brokers
-
-```text
-   zookeeper-1 (2181)   zookeeper-2 (2182)   zookeeper-3 (2183)    ensemble: 1 leader + 2 followers
-          └────────────────────┼────────────────────┘             quórum = 2 de 3
-                               │ registro de brokers · elección del controller · metadata de tópicos
-          ┌────────────────────┼────────────────────┐
-     kafka-1 (9092)       kafka-2 (9093)       kafka-3 (9094)      guardan los mensajes (RF 3)
-```
-
-- **ZooKeeper coordina y los brokers guardan los mensajes.** ZooKeeper lleva el registro de brokers, elige el controller y guarda la metadata de los tópicos.
-- **Quórum:** el ensemble decide por mayoría. Con 3 nodos la mayoría es 2, así que **tolera la caída de 1 ZooKeeper**; con 2 caídos se detiene la coordinación (rúbrica EP6).
-- **Brokers:** con RF 3 y `min.insync.replicas=2`, tolera la caída de 1 broker sin perder mensajes.
-- Cada broker conoce los 3 ZooKeeper (`KAFKA_ZOOKEEPER_CONNECT`): si su ZooKeeper cae, se reconecta a otro.
+1. **Productor:** cuando una cita se crea, cancela, aprueba o rechaza, [CitaHistorialPublicador](src/main/java/com/belleza/reservas/mensajeria/CitaHistorialPublicador.java) envía un `CitaHistorialEvento` a `salon.citas.historial`. El envío espera a que la cita quede guardada en la base (`afterCommit`): si la transacción falla, no se publica nada.
+2. **Consumidor:** [CitaHistorialConsumidor](ms-analitica/src/main/java/com/belleza/analitica/historial/CitaHistorialConsumidor.java) (grupo `analitica`) valida cada evento, lo procesa una sola vez y escribe el `correlationId` en sus logs.
+3. **Pipeline de Kafka Streams:** [PipelineTopology](ms-analitica/src/main/java/com/belleza/analitica/streams/PipelineTopology.java) lee el mismo tópico con su propio grupo (`salon-pipeline-app`), descarta los eventos incompletos (`filter`), los convierte en `EstadoCita` (`mapValues`) y los escribe en `salon.citas.estado-actual`. La key sigue siendo el id de la cita.
 
 ### Tópicos
 
-Se crean con [kafka/crear-topicos.ps1](kafka/crear-topicos.ps1) (o `.sh`). `auto.create.topics.enable=false`: ningún tópico se crea por accidente.
+Se crean con [kafka/crear-topicos.ps1](kafka/crear-topicos.ps1) (o `.sh`). El broker tiene `auto.create.topics.enable=false`: ningún tópico se crea por accidente.
 
 | Tópico | Particiones | RF | cleanup.policy | Retención | min.insync | Key |
 |---|---|---|---|---|---|---|
-| `salon.citas.historial` | 3 | 3 | `delete` | `retention.ms` = 7 días | 2 | id de la cita |
+| `salon.citas.historial` | 3 | 3 | `delete` | 7 días (`retention.ms`) | 2 | id de la cita |
 | `salon.citas.estado-actual` | 3 | 3 | `compact` | el último valor de cada key | 2 | id de la cita |
 | `salon.citas.historial.DLT` | 3 | 3 | `delete` | la del broker (7 días / 50 MB) | 2 | la del mensaje original |
 | `salon.pruebas.carga` | 3 | 3 | `delete` | la del broker (7 días / 50 MB) | — | `sensor-0` a `sensor-4` |
 
-- **RF 3 con `min.insync.replicas=2` y `acks=all`:** se tolera la caída de 1 broker sin perder mensajes (guía 3.3.1).
-- **Key = id de la cita:** todos los eventos de una cita caen en la misma partición y en orden. En el tópico compact queda una "fila" por cita.
+**Por qué 3 particiones y 3 réplicas:**
+- **3 particiones:** permiten hasta 3 consumidores del mismo grupo leyendo en paralelo, uno por partición. Con más instancias que particiones, las sobrantes quedan sin trabajo.
+- **3 réplicas:** una copia en cada broker, así ninguna partición depende de un solo broker. Junto con `min.insync.replicas=2` y `acks=all`, un mensaje confirmado está en al menos 2 brokers.
+- **Key = id de la cita:** Kafka manda todos los mensajes con la misma key a la misma partición, así que los eventos de una cita se leen en el orden en que ocurrieron.
+
+**Retención y compactación:**
+- **`delete` (historial):** guarda todos los eventos de cada cita y borra los que tienen más de 7 días. Sirve para reconstruir lo que pasó con una cita.
+- **`compact` (estado-actual):** con el tiempo, Kafka deja solo el **último** mensaje de cada key: una "fila" por cita con su estado más reciente. La compactación no es inmediata: mientras tanto se pueden ver también los estados anteriores.
+- **Default del broker:** 7 días o 50 MB por partición, lo que ocurra primero. Se aplica a los tópicos que no tienen retención propia (la DLT y el de carga).
+
+### El evento `CitaHistorialEvento`
+
+Cada mensaje de `salon.citas.historial` es un JSON con estos campos. No lleva contraseñas ni datos sensibles.
+
+| Campo | Tipo | Contenido |
+|---|---|---|
+| `eventoId` | UUID | ID único del mensaje; el consumidor lo usa para no procesarlo dos veces |
+| `citaId` | número | Id de la cita (también es la key del mensaje) |
+| `tipo` | texto | `CREADA`, `APROBADA`, `RECHAZADA` o `CANCELADA` |
+| `clienta` | texto | El `sub` del token de Cognito de la clienta (un identificador, no el email) |
+| `especialista` | texto | Nombre de la especialista |
+| `servicio` | texto | Nombre del servicio |
+| `fechaHora` | fecha ISO-8601 | Fecha y hora de la cita |
+| `timestamp` | número | Cuándo se publicó el evento, en milisegundos |
+
+Además del cuerpo, cada mensaje lleva el header **`correlationId`** (un UUID por mensaje), que ms-analitica escribe en todas las líneas de log de ese mensaje para seguirlo de punta a punta.
+
+En `salon.citas.estado-actual`, el pipeline escribe un `EstadoCita` más pequeño: `citaId`, `estado` (el `tipo` del último evento) y `actualizadoEn` (el `timestamp` de ese evento).
+
+### Consumer groups
+
+Cada grupo lleva su propia posición (offset) en el tópico, así que todos reciben todos los mensajes sin interferir entre sí. Dentro de un grupo, Kafka reparte las particiones entre las instancias.
+
+| Grupo | Quién | Lee |
+|---|---|---|
+| `analitica` | `@KafkaListener` de ms-analitica | `salon.citas.historial` |
+| `salon-pipeline-app` | Kafka Streams de ms-analitica (su `application-id`) | `salon.citas.historial` |
+| `carga-lento` | `SlowConsumer`, solo con el perfil `carga` | `salon.pruebas.carga` |
+
+Con 2 instancias de ms-analitica, cada grupo reparte sus 3 particiones entre las 2 (por ejemplo 2 y 1). Si una instancia se detiene, Kafka hace un *rebalance* y la otra se queda con las 3.
+
+### Offsets y lag
+
+El **LAG** es cuántos mensajes le faltan a un grupo por procesar en una partición: **LAG = LOG-END-OFFSET − CURRENT-OFFSET**. Si crece sin bajar, el consumidor no da abasto.
+
+```powershell
+# Por terminal
+docker exec kafka-1 kafka-consumer-groups --bootstrap-server kafka-1:29092 --describe --group analitica
+
+# Por la API de ms-kafka-admin (la misma información, en JSON)
+curl http://localhost:8084/v1/admin/groups/analitica
+```
+
+También se ve en Kafka UI (http://localhost:8090 → Consumers).
+
+### Manejo de errores
+
+La configuración está en [KafkaRetryConfig](ms-analitica/src/main/java/com/belleza/analitica/config/KafkaRetryConfig.java):
+
+| Qué falla | Qué pasa |
+|---|---|
+| El evento no pasa la validación (`@Valid`: falta `eventoId`, `citaId`, `tipo` o `timestamp`) | Va directo a la DLT, sin reintentos: nunca va a funcionar |
+| El JSON no se puede leer | `ErrorHandlingDeserializer` lo entrega al manejador de errores, que lo manda a la DLT sin reintentos. Sin él, el consumidor quedaría atascado en ese mensaje |
+| `IllegalArgumentException` | Error no transitorio: directo a la DLT |
+| Cualquier otro error (transitorio) | **4 reintentos** esperando **1 s, 2 s, 4 s y 8 s** (backoff exponencial, tope de 10 s por espera). Si sigue fallando, va a la DLT |
+
+- **DLT:** los mensajes que fallaron definitivamente quedan en `salon.citas.historial.DLT`, en la misma partición y con headers `kafka_dlt-*` que dicen qué excepción hubo y de qué tópico, partición y offset venían. Un JSON roto se guarda con sus bytes originales.
+- **Reintentos bloqueantes:** mientras espera para reintentar, ese consumidor no lee otros mensajes. Mantiene el orden por cita a costa de frenar el resto, y el backoff evita saturar a un servicio que ya está fallando.
+- **Idempotencia:** cada `eventoId` procesado se guarda en la tabla `processed_messages` (H2, en `ms-analitica/data/`). Si el mismo mensaje llega dos veces, la segunda se ignora. El INSERT y el procesamiento van en una sola transacción: si el procesamiento falla, el reintento puede volver a procesarlo.
+- **Pipeline de Streams:** un JSON roto se registra en el log y se salta (`LogAndContinueExceptionHandler`), para que no detenga el pipeline.
+
+**Un fallo de Kafka no afecta la creación de citas.** Si Kafka no responde, el envío se rinde a los **3 s** (`max.block.ms=3000`) en vez de los 60 s por defecto, deja un `ERROR` en el log y la petición sigue: la cita ya está guardada, y la clienta recibe su respuesta normal, nunca un 500. RabbitMQ funciona igual. Fuera de local, la dirección de los brokers se indica con la variable `KAFKA_BOOTSTRAP_SERVERS`.
+
+### ms-kafka-admin
+
+[ms-kafka-admin](ms-kafka-admin) (puerto 8084) es una API REST para administrar Kafka con el `AdminClient`, protegida con el JWT de Cognito (solo el grupo **aprobadores**). Cada endpoint equivale a un comando de Kafka:
+
+| Método | Ruta (`/v1/admin`) | Qué hace | Equivale a |
+|---|---|---|---|
+| `POST` | `/topics` | Crear un tópico con particiones, réplicas y configs | `kafka-topics --create` |
+| `GET` | `/topics` | Listar tópicos (sin los internos `__...`) | `kafka-topics --list` |
+| `GET` | `/topics/{nombre}` | Particiones (líder, réplicas, ISR) y configs | `kafka-topics --describe` |
+| `PUT` | `/topics/{nombre}/config` | Cambiar configs (por ejemplo `retention.ms`) | `kafka-configs --alter` |
+| `PUT` | `/topics/{nombre}/particiones` | Aumentar particiones (bajar → 400) | `kafka-topics --alter --partitions` |
+| `DELETE` | `/topics/{nombre}` | Borrar un tópico (internos y del salón → 409) | `kafka-topics --delete` |
+| `GET` | `/groups` | Consumer groups con su estado | `kafka-consumer-groups --list` |
+| `GET` | `/groups/{id}` | Miembros y, por partición, offsets y LAG | `kafka-consumer-groups --describe` |
+
+Los errores siguen el formato de ms-rabbit-admin: 400 (validación), 404 (no existe), 409 (ya existe o protegido) y 503 (Kafka no disponible). El detalle está en su [README](ms-kafka-admin/README.md).
+
+### Casos de uso
+
+- **Historial de cada cita:** todos los cambios de una cita, en orden y con fecha, para saber qué pasó y cuándo (auditoría y soporte).
+- **Estado actual de cada cita:** `salon.citas.estado-actual` sirve como una tabla siempre al día. Un panel o un servicio nuevo puede leerla desde el principio y reconstruir el estado de todas las citas sin consultar la base de ms-reservas.
+- **Analítica sin tocar el sistema de reservas:** ms-analitica procesa los eventos por su cuenta; si se cae o va lento, las reservas siguen funcionando y el procesamiento se pone al día después (eso es el LAG).
+- **Servicios nuevos sin cambiar ms-reservas:** basta con crear otro consumer group sobre `salon.citas.historial`. Como Kafka guarda los mensajes 7 días, el nuevo servicio puede leer también eventos pasados.
+- **Operación del clúster:** ms-kafka-admin y Kafka UI permiten revisar tópicos, cambiar retenciones, ampliar particiones y vigilar el lag sin entrar a los contenedores.
 
 ### Microservicios y puertos
 
 | Servicio | Puerto | Rol en Kafka |
 |---|---|---|
-| ms-reservas | 8080 | **Productor** del historial ([CitaHistorialPublicador](src/main/java/com/belleza/reservas/mensajeria/CitaHistorialPublicador.java)) |
+| ms-reservas | 8080 | **Productor** del historial |
 | ms-notificaciones | 8081 | — (solo RabbitMQ) |
 | ms-rabbit-admin | 8082 | — (solo RabbitMQ) |
 | [ms-analitica](ms-analitica) | 8083 | **Consumidor** (`@KafkaListener`) y pipeline de **Kafka Streams** |
 | [ms-kafka-admin](ms-kafka-admin) | 8084 | API REST de administración con el `AdminClient` |
-| Kafka UI | 8090 | Interfaz web del cluster |
+| Kafka UI | 8090 | Interfaz web del clúster |
 | Brokers | 9092, 9093, 9094 | Desde tu PC. Dentro de Docker: `kafka-N:29092` |
 | ZooKeeper | 2181, 2182, 2183 | Desde tu PC. Dentro de Docker: `zookeeper-N:2181` |
 
 ### Cómo levantar todo en local (PowerShell)
 
 ```powershell
-# 1. Cluster Kafka: 3 ZooKeeper + 3 brokers + Kafka UI
+# 1. Clúster Kafka: 3 ZooKeeper + 3 brokers + Kafka UI
 cd kafka
 docker compose up -d
 docker compose ps                  # deben quedar 7 contenedores "Up"
@@ -202,7 +303,7 @@ docker compose ps                  # deben quedar 7 contenedores "Up"
 # 2. Tópicos (se puede ejecutar varias veces: --if-not-exists)
 .\crear-topicos.ps1
 
-# 3. (Opcional) RabbitMQ, para ver los dos brokers a la vez
+# 3. (Opcional) RabbitMQ, para ver los dos a la vez
 cd ..\rabbitmq
 docker compose up -d
 
@@ -221,31 +322,23 @@ cd ..
 # 7. Ver los mensajes en Kafka UI: http://localhost:8090 → Topics
 ```
 
-### Qué guía cubre cada parte
-
-| Guía | Qué se hizo | Dónde |
-|---|---|---|
-| **3.2.1** Productor y consumidor | docker-compose con 3 brokers, tópicos, productor en ms-reservas, `@KafkaListener` en ms-analitica | [kafka/](kafka), [CitaHistorialPublicador](src/main/java/com/belleza/reservas/mensajeria/CitaHistorialPublicador.java), [CitaHistorialConsumidor](ms-analitica/src/main/java/com/belleza/analitica/historial/CitaHistorialConsumidor.java) |
-| **3.2.2** Kafka Streams | Pipeline historial → `filter` → `mapValues` → estado-actual | [PipelineTopology](ms-analitica/src/main/java/com/belleza/analitica/streams/PipelineTopology.java) |
-| **3.3.1** Replicación y consumer groups | RF 3, `min.insync.replicas=2`, `acks=all`, idempotencia, LAG | [crear-topicos.ps1](kafka/crear-topicos.ps1), [application.properties](src/main/resources/application.properties) |
-| **3.3.2** Tuning y carga | batch 32KB, `linger.ms` 20, snappy, retención del broker, prueba de carga con `SlowConsumer` | [carga/](ms-analitica/src/main/java/com/belleza/analitica/carga), [docker-compose.yml](kafka/docker-compose.yml) |
-| **3.3.3** Manejo de errores | `@Valid`, `ErrorHandlingDeserializer`, `ExponentialBackOff` (4 reintentos: 1 s, 2 s, 4 s, 8 s; tope 10 s), `IllegalArgumentException` no reintentable, DLT, idempotencia con `processed_messages`, correlation ID en el MDC | [KafkaRetryConfig](ms-analitica/src/main/java/com/belleza/analitica/config/KafkaRetryConfig.java), [ProcesadorHistorial](ms-analitica/src/main/java/com/belleza/analitica/historial/ProcesadorHistorial.java) |
-
-**Diferencias con las guías por usar Spring Boot 4** (comprobadas en los jars de `spring-kafka 4.1.1` y `kafka-streams 4.2.1`):
-- **`spring-boot-starter-kafka`** en vez de `spring-kafka` solo: en Spring Boot 4 la autoconfiguración de Kafka está en un módulo aparte. Sin el starter, las propiedades `spring.kafka.*` se ignoran.
-- **`JacksonJsonSerializer`, `JacksonJsonDeserializer` y `JacksonJsonSerde`** en vez de `JsonSerializer`, `JsonDeserializer` y `JsonSerde`: los de la guía están deprecados (`forRemoval`) y usan Jackson 2; los nuevos usan Jackson 3, el de Spring Boot 4.
-- **`deserialization.exception.handler`** en vez de `default.deserialization.exception.handler`, que está deprecada en Kafka Streams 4.
-- **`--bootstrap-server kafka-1:29092`** en los scripts, en vez de `localhost:9092`: con 3 brokers, dentro del contenedor `localhost:9093` y `localhost:9094` no existen.
-- **Trusted packages** limitados a los paquetes de ms-analitica, en vez de `"*"`.
-
 ### Demos
 
 | Demo | Cómo se corre | Qué se ve |
 |---|---|---|
-| **Prueba de carga** (3.3.2) | ms-analitica con `--spring.profiles.active=carga` y luego `curl -X POST "http://localhost:8083/api/carga?cantidad=5000"` | 5000 mensajes en ~0,5 s. El LAG de `carga-lento` baja a ~65 msg/s: `kafka-consumer-groups --describe --group carga-lento` |
-| **Manejo de errores** (3.3.3) | ms-analitica con `--spring.profiles.active=demo-errores`. Se envían mensajes con `kafka-console-producer` (`parse.key=true`, `parse.headers=true`) | Válido → procesado. Repetido → "duplicado, se ignora". Inválido o JSON roto → DLT sin reintentos. `tipo: "SIMULAR_FALLO"` → 4 reintentos (1 s, 2 s, 4 s, 8 s) y luego DLT. Los headers `kafka_dlt-*` explican el error |
-| **Consumer groups** (3.3.1) | Dos instancias: `java -jar ms-analitica.jar --server.port=8083` y `--server.port=8084` (con ms-kafka-admin detenido: también usa el 8084). Para que no compartan carpeta, cada una lleva su propio `--spring.kafka.streams.state-dir` | Las 3 particiones se reparten entre las 2 instancias ("partitions assigned/revoked"). Al detener una, la otra recupera las 3 |
+| **Prueba de carga** | ms-analitica con `--spring.profiles.active=carga` y luego `curl -X POST "http://localhost:8083/api/carga?cantidad=5000"` | 5000 mensajes en ~0,5 s (lotes de 32 KB, `linger.ms` 20, compresión snappy). El LAG de `carga-lento` baja a ~65 msg/s: `kafka-consumer-groups --describe --group carga-lento` |
+| **Manejo de errores** | ms-analitica con `--spring.profiles.active=demo-errores`. Se envían mensajes con `kafka-console-producer` (`parse.key=true`, `parse.headers=true`) | Válido → procesado. Repetido → "duplicado, se ignora". Inválido o JSON roto → DLT sin reintentos. `tipo: "SIMULAR_FALLO"` → 4 reintentos (1 s, 2 s, 4 s, 8 s) y luego DLT, con los headers `kafka_dlt-*` |
+| **Consumer groups** | Dos instancias: `java -jar ms-analitica.jar --server.port=8083` y `--server.port=8084` (con ms-kafka-admin detenido: también usa el 8084). Cada una con su propio `--spring.kafka.streams.state-dir` | Las 3 particiones se reparten entre las 2 instancias ("partitions assigned/revoked"). Al detener una, la otra recupera las 3 |
+| **Tolerancia de ZooKeeper** | `docker stop zookeeper-1`, revisar, y `docker start zookeeper-1` | Los 3 brokers siguen respondiendo y `kafka-topics --describe` funciona. Al volver, `zookeeper-1` entra como follower y se sincroniza |
 | **ms-kafka-admin** | Perfil `local-sin-seguridad` y los ejemplos curl de su [README](ms-kafka-admin/README.md) | Crear, consultar, modificar y borrar tópicos; aumentar particiones (bajar → 400); `__consumer_offsets` → 409; LAG por partición, igual que `kafka-consumer-groups` |
+
+### Detalles de implementación con Spring Boot 4
+
+- **`spring-boot-starter-kafka`** en vez de `spring-kafka` solo: en Spring Boot 4 la autoconfiguración de Kafka está en un módulo aparte. Sin el starter, las propiedades `spring.kafka.*` se ignoran.
+- **`JacksonJsonSerializer`, `JacksonJsonDeserializer` y `JacksonJsonSerde`**: reemplazan a `JsonSerializer`, `JsonDeserializer` y `JsonSerde`, que en `spring-kafka 4` están deprecados y usan Jackson 2. Los nuevos usan Jackson 3, el de Spring Boot 4.
+- **`deserialization.exception.handler`** en Kafka Streams: reemplaza a `default.deserialization.exception.handler`, deprecada en Kafka Streams 4.
+- **`--bootstrap-server kafka-1:29092`** en los scripts: con 3 brokers, dentro de un contenedor `localhost:9093` y `localhost:9094` no existen.
+- **Trusted packages** limitados a los paquetes de ms-analitica, en vez de `"*"`: el deserializador solo crea objetos de las clases propias.
 
 ---
 
