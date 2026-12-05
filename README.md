@@ -144,6 +144,21 @@ Kafka funciona **en paralelo** a RabbitMQ: ms-reservas publica cada cambio de un
  Kafka UI (8090)       ──► la misma información, en el navegador
 ```
 
+### Clúster: 3 ZooKeeper + 3 brokers
+
+```text
+   zookeeper-1 (2181)   zookeeper-2 (2182)   zookeeper-3 (2183)    ensemble: 1 leader + 2 followers
+          └────────────────────┼────────────────────┘             quórum = 2 de 3
+                               │ registro de brokers · elección del controller · metadata de tópicos
+          ┌────────────────────┼────────────────────┐
+     kafka-1 (9092)       kafka-2 (9093)       kafka-3 (9094)      guardan los mensajes (RF 3)
+```
+
+- **ZooKeeper coordina y los brokers guardan los mensajes.** ZooKeeper lleva el registro de brokers, elige el controller y guarda la metadata de los tópicos.
+- **Quórum:** el ensemble decide por mayoría. Con 3 nodos la mayoría es 2, así que **tolera la caída de 1 ZooKeeper**; con 2 caídos se detiene la coordinación (rúbrica EP6).
+- **Brokers:** con RF 3 y `min.insync.replicas=2`, tolera la caída de 1 broker sin perder mensajes.
+- Cada broker conoce los 3 ZooKeeper (`KAFKA_ZOOKEEPER_CONNECT`): si su ZooKeeper cae, se reconecta a otro.
+
 ### Tópicos
 
 Se crean con [kafka/crear-topicos.ps1](kafka/crear-topicos.ps1) (o `.sh`). `auto.create.topics.enable=false`: ningún tópico se crea por accidente.
@@ -169,16 +184,20 @@ Se crean con [kafka/crear-topicos.ps1](kafka/crear-topicos.ps1) (o `.sh`). `auto
 | [ms-kafka-admin](ms-kafka-admin) | 8084 | API REST de administración con el `AdminClient` |
 | Kafka UI | 8090 | Interfaz web del cluster |
 | Brokers | 9092, 9093, 9094 | Desde tu PC. Dentro de Docker: `kafka-N:29092` |
+| ZooKeeper | 2181, 2182, 2183 | Desde tu PC. Dentro de Docker: `zookeeper-N:2181` |
 
 ### Cómo levantar todo en local (PowerShell)
 
 ```powershell
-# 1. Cluster Kafka: ZooKeeper + 3 brokers + Kafka UI
+# 1. Cluster Kafka: 3 ZooKeeper + 3 brokers + Kafka UI
 cd kafka
 docker compose up -d
-docker compose ps                  # deben quedar 5 contenedores "Up"
-# Si un broker queda "Exited" con NodeExistsException (pasa al reiniciar el PC: ZooKeeper
-# todavía recuerda la sesión vieja del broker), espera 1 minuto y repite: docker compose up -d
+docker compose ps                  # deben quedar 7 contenedores "Up"
+# Si un broker queda "Exited", espera 1 minuto y repite: docker compose up -d
+#   - NodeExistsException: pasa al reiniciar el PC; ZooKeeper todavía recuerda la sesión vieja del broker
+#   - "Timed out waiting for connection to Zookeeper": el broker arrancó antes de que el ensemble tuviera quórum
+# Ver qué ZooKeeper es leader y cuáles follower:
+#   docker exec zookeeper-1 bash -c "echo srvr | nc localhost 2181" | Select-String Mode
 
 # 2. Tópicos (se puede ejecutar varias veces: --if-not-exists)
 .\crear-topicos.ps1

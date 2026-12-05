@@ -1,36 +1,80 @@
-# Kafka con Docker Compose: ZooKeeper + 3 brokers + Kafka UI (basado en la guía 3.2.1)
+# Kafka con Docker Compose: 3 ZooKeeper + 3 brokers + Kafka UI (basado en la guía 3.2.1)
 # Levantar: docker compose up -d
-# Verificar: docker compose ps   (deben quedar 5 contenedores arriba)
+# Verificar: docker compose ps   (deben quedar 7 contenedores arriba)
 #
 # Se omite 'version' (la guía usa '3.8'): Docker Compose v2 lo marca como obsoleto y lo ignora
 # 3 brokers: factor de réplica 3 = estándar de producción, tolera la caída de 2 brokers (guía 3.3.1)
+#
+# ZooKeeper coordina el clúster: registro de brokers, elección del controller y metadata de los tópicos.
+# Los brokers son los que guardan los mensajes.
+# 3 ZooKeeper (rúbrica EP6): el ensemble trabaja por quórum (mayoría). Con 3 nodos la mayoría es 2,
+# así que tolera la caída de 1 ZooKeeper. Con 2 caídos no hay quórum y el clúster deja de coordinarse.
+
+# Configuración común de los 3 ZooKeeper
+x-zookeeper: &zookeeper
+  image: confluentinc/cp-zookeeper:7.5.0
+  environment: &zookeeper-env
+    # Puerto donde los brokers se conectan a ZooKeeper (guía 3.2.1)
+    ZOOKEEPER_CLIENT_PORT: 2181
+    # Unidad básica de tiempo de ZooKeeper en ms (heartbeats y timeouts) (guía 3.2.1)
+    ZOOKEEPER_TICK_TIME: 2000
+    # Ticks que un follower tiene para conectarse y sincronizarse con el leader al arrancar (5 x 2 s = 10 s)
+    ZOOKEEPER_INIT_LIMIT: 5
+    # Ticks que un follower puede quedar atrasado respecto del leader (2 x 2 s = 4 s)
+    ZOOKEEPER_SYNC_LIMIT: 2
+    # Los 3 miembros del ensemble: 2888 = sincronización con el leader, 3888 = elección del leader
+    ZOOKEEPER_SERVERS: "zookeeper-1:2888:3888;zookeeper-2:2888:3888;zookeeper-3:2888:3888"
+    # Limita la RAM de la JVM de cada ZooKeeper
+    KAFKA_HEAP_OPTS: "-Xmx256m -Xms256m"
 
 services:
-  # ZooKeeper: Coordinador del cluster Kafka (guía 3.2.1)
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.5.0
-    container_name: zookeeper
+  # ZooKeeper 1, 2 y 3: coordinadores del clúster Kafka (guía 3.2.1), en ensemble de 3
+  zookeeper-1:
+    <<: *zookeeper
+    container_name: zookeeper-1
+    hostname: zookeeper-1
     environment:
-      # Puerto donde los brokers se conectan a ZooKeeper (guía 3.2.1)
-      ZOOKEEPER_CLIENT_PORT: 2181
-      # Unidad básica de tiempo de ZooKeeper en ms (heartbeats y timeouts) (guía 3.2.1)
-      ZOOKEEPER_TICK_TIME: 2000
+      <<: *zookeeper-env
+      # ID único dentro del ensemble (debe calzar con su posición en ZOOKEEPER_SERVERS)
+      ZOOKEEPER_SERVER_ID: 1
     ports:
       - "2181:2181"
+
+  zookeeper-2:
+    <<: *zookeeper
+    container_name: zookeeper-2
+    hostname: zookeeper-2
+    environment:
+      <<: *zookeeper-env
+      ZOOKEEPER_SERVER_ID: 2
+    ports:
+      - "2182:2181" # mismo puerto 2181 dentro de Docker; 2182 en mi PC
+
+  zookeeper-3:
+    <<: *zookeeper
+    container_name: zookeeper-3
+    hostname: zookeeper-3
+    environment:
+      <<: *zookeeper-env
+      ZOOKEEPER_SERVER_ID: 3
+    ports:
+      - "2183:2181" # mismo puerto 2181 dentro de Docker; 2183 en mi PC
 
   # Kafka Broker 1: Servidor de mensajes (guía 3.2.1)
   kafka-1:
     image: confluentinc/cp-kafka:7.5.0
     container_name: kafka-1
     depends_on:
-      - zookeeper
+      - zookeeper-1
+      - zookeeper-2
+      - zookeeper-3
     ports:
       - "9092:9092" # Puerto externo para conectar desde mi PC
     environment:
       # ID único del broker dentro del cluster (guía 3.2.1)
       KAFKA_BROKER_ID: 1
-      # Dónde está ZooKeeper (guía 3.2.1)
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      # Dónde está ZooKeeper (guía 3.2.1): los 3 nodos; si uno cae, el broker usa otro
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper-1:2181,zookeeper-2:2181,zookeeper-3:2181"
       # Configuración para permitir conexiones internas (Docker) y externas (Tu PC) (guía 3.2.1)
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-1:29092,PLAINTEXT_HOST://localhost:9092
       # Puertos donde escucha de verdad: 29092 dentro de Docker y SU propio puerto (9092) hacia mi PC
@@ -59,12 +103,14 @@ services:
     image: confluentinc/cp-kafka:7.5.0
     container_name: kafka-2
     depends_on:
-      - zookeeper
+      - zookeeper-1
+      - zookeeper-2
+      - zookeeper-3
     ports:
       - "9093:9093" # Puerto externo para conectar desde mi PC
     environment:
       KAFKA_BROKER_ID: 2
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper-1:2181,zookeeper-2:2181,zookeeper-3:2181"
       # Interno: kafka-2:29092 / Externo: localhost:9093 (guía 3.2.1)
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-2:29092,PLAINTEXT_HOST://localhost:9093
       KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9093
@@ -83,12 +129,14 @@ services:
     image: confluentinc/cp-kafka:7.5.0
     container_name: kafka-3
     depends_on:
-      - zookeeper
+      - zookeeper-1
+      - zookeeper-2
+      - zookeeper-3
     ports:
       - "9094:9094" # Puerto externo para conectar desde mi PC
     environment:
       KAFKA_BROKER_ID: 3
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper-1:2181,zookeeper-2:2181,zookeeper-3:2181"
       # Interno: kafka-3:29092 / Externo: localhost:9094 (guía 3.2.1)
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-3:29092,PLAINTEXT_HOST://localhost:9094
       KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9094
@@ -117,5 +165,5 @@ services:
       KAFKA_CLUSTERS_0_NAME: local
       # Brokers a los que se conecta la UI, por la red interna de Docker
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-1:29092,kafka-2:29092,kafka-3:29092
-      # Dónde está ZooKeeper (guía 3.2.1)
-      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+      # Dónde está ZooKeeper (guía 3.2.1): los 3 nodos del ensemble
+      KAFKA_CLUSTERS_0_ZOOKEEPER: "zookeeper-1:2181,zookeeper-2:2181,zookeeper-3:2181"
