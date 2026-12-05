@@ -5,9 +5,11 @@ Sistema de reservas para un salón de belleza, al estilo AgendaPro. Proyecto de 
 Hay dos roles, que salen de los grupos de Amazon Cognito:
 
 - **Clienta** (grupo `clientes`): reserva una hora eligiendo servicio, especialista y horario, y puede editar o cancelar sus citas mientras estén pendientes.
-- **Aprobadora** (grupo `aprobadores`): revisa las citas pendientes y las aprueba o rechaza con un comentario. También administra el catálogo y RabbitMQ.
+- **Aprobadora** (grupo `aprobadores`): revisa las citas pendientes y las aprueba o rechaza con un comentario. También administra el catálogo y la mensajería (RabbitMQ y Kafka).
 
-Cada cambio de una cita genera un **evento** que viaja por RabbitMQ hasta los consumidores: avisos a la clienta, aviso a la aprobadora y comprobante de reserva.
+Cada cambio de una cita genera un **evento** que se publica en dos sistemas de mensajería:
+- **RabbitMQ:** llega a los consumidores de notificaciones (avisos a la clienta, aviso a la aprobadora y comprobante de reserva).
+- **Kafka:** queda en el historial de la cita, que alimenta la analítica y una vista con el estado actual de cada cita.
 
 ---
 
@@ -31,21 +33,39 @@ flowchart LR
   RES -- "eventos AMQP<br/>IP privada de la VPC" --> MQ
   MQ --> NOT
   ADM -- "RabbitAdmin" --> MQ
+
+  subgraph LOCAL["Local · docker compose (kafka/)"]
+    direction TB
+    ZK["ZooKeeper<br/>ensemble de 3"]
+    KB["Kafka<br/>3 brokers · RF 3"]
+    UI["Kafka UI<br/>:8090"]
+    ANA["ms-analitica<br/>:8083"]
+    KADM["ms-kafka-admin<br/>:8084"]
+    ZK --- KB
+    UI --> KB
+    KB -- "historial" --> ANA
+    ANA -- "estado-actual" --> KB
+    KADM -- "AdminClient" --> KB
+  end
+  RES -- "eventos Kafka<br/>salon.citas.historial" --> KB
 ```
 
 - **Infraestructura:** está toda en Terraform ([infra/](infra)) y se aplica a mano, con estado local.
-- **Despliegue del código:** el backend se publica en ECS con un script o con GitHub Actions; el front, en Amplify; RabbitMQ y los dos microservicios de mensajería los levanta la EC2 con `docker compose`.
+- **Despliegue del código:** el backend se publica en ECS con un script o con GitHub Actions; el front, en Amplify; RabbitMQ y los dos microservicios de RabbitMQ los levanta la EC2 con `docker compose`.
+- **Kafka:** el clúster, ms-analitica y ms-kafka-admin corren **en local** (todavía no se despliegan en AWS). En ECS, ms-reservas sigue funcionando aunque no haya Kafka: el envío falla en 3 s, queda en el log y la cita se guarda igual (ver [Mensajería con Kafka](#mensajería-con-kafka)).
 
 ## Microservicios
 
 | Microservicio | Carpeta | Puerto | Responsabilidad | Despliegue |
 |---|---|---|---|---|
-| **ms-reservas** | [raíz (`/`)](src/main/java/com/belleza/reservas) | 8080 | Citas (crear, editar, cancelar), aprobaciones, catálogo de servicios y especialistas. **Productor** de los eventos de citas. | ECS Fargate (imagen en ECR) con [scripts/publicar-ecs.ps1](scripts/publicar-ecs.ps1) o el pipeline *Back · Deploy* |
-| **ms-notificaciones** | [ms-notificaciones/](ms-notificaciones) | 8081 | **Consumidores** de los eventos (aviso a la clienta, aviso a la aprobadora, comprobante), las DLQ y el ejemplo *Hello World* de la guía 2.1.2. | EC2, con `docker compose` |
+| **ms-reservas** | [raíz (`/`)](src/main/java/com/belleza/reservas) | 8080 | Citas (crear, editar, cancelar), aprobaciones, catálogo de servicios y especialistas. **Productor** de los eventos de citas en RabbitMQ y en Kafka. | ECS Fargate (imagen en ECR) con [scripts/publicar-ecs.ps1](scripts/publicar-ecs.ps1) o el pipeline *Back · Deploy* |
+| **ms-notificaciones** | [ms-notificaciones/](ms-notificaciones) | 8081 | **Consumidores** de RabbitMQ (aviso a la clienta, aviso a la aprobadora, comprobante), las DLQ y un ejemplo *Hello World* (`salon.saludos`). | EC2, con `docker compose` |
 | **ms-rabbit-admin** | [ms-rabbit-admin/](ms-rabbit-admin) | 8082 | API REST para administrar colas, exchanges y bindings en tiempo de ejecución, con `RabbitAdmin`. | EC2, con `docker compose`, detrás del API Gateway |
+| **ms-analitica** | [ms-analitica/](ms-analitica) | 8083 | **Consumidor de Kafka** del historial de citas (`@KafkaListener`, con reintentos, DLT e idempotencia) y **pipeline de Kafka Streams** que mantiene el estado actual de cada cita. | Local, con Maven |
+| **ms-kafka-admin** | [ms-kafka-admin/](ms-kafka-admin) | 8084 | API REST para **administrar Kafka** con el `AdminClient`: tópicos, configs, particiones y consumer groups con su lag. | Local, con Maven |
 | **frontend** | [frontend/](frontend) | 4200 (local) | SPA Angular 22: login, *Mis citas* (clienta), *Pendientes* (aprobadora) e *Identidad* (demo de los tokens). | AWS Amplify, con el pipeline *Front · Deploy* |
 
-Los tres microservicios usan Spring Boot 4.1.1 y Java 21, y cada uno es un proyecto Maven independiente con su propio `mvnw`.
+Los cinco microservicios usan Spring Boot 4.1.1 y Java 21, y cada uno es un proyecto Maven independiente con su propio `mvnw`.
 
 ---
 
@@ -59,7 +79,7 @@ Los tres microservicios usan Spring Boot 4.1.1 y Java 21, y cada uno es un proye
 | `salon.citas.eventos` | **TOPIC** | `cita.aprobada` | `salon.comprobantes` | `salon.comprobantes.dlq` | [ComprobanteConsumidor](ms-notificaciones/src/main/java/com/belleza/notificaciones/comprobante/ComprobanteConsumidor.java) |
 | `salon.citas.directo` | **DIRECT** | `cita.creada` | `salon.aprobaciones` | `salon.aprobaciones.dlq` | [AvisoAprobadoraConsumidor](ms-notificaciones/src/main/java/com/belleza/notificaciones/aprobacion/AvisoAprobadoraConsumidor.java) |
 | `salon.citas.dlx` | **DIRECT** (dead letter) | `notificaciones` / `comprobantes` / `aprobaciones` | las 3 DLQ | — | [DlqConsumidor](ms-notificaciones/src/main/java/com/belleza/notificaciones/dlq/DlqConsumidor.java) |
-| *(default)* | direct | `salon.saludos` | `salon.saludos` | — | [SaludoConsumidor](ms-notificaciones/src/main/java/com/belleza/notificaciones/saludo/SaludoConsumidor.java) (guía 2.1.2) |
+| *(default)* | direct | `salon.saludos` | `salon.saludos` | — | [SaludoConsumidor](ms-notificaciones/src/main/java/com/belleza/notificaciones/saludo/SaludoConsumidor.java) (ejemplo *Hello World*) |
 
 - **Colas principales:** tienen `x-dead-letter-exchange`, `x-dead-letter-routing-key`, `x-message-ttl` (5 min) y `x-max-length` (1000).
 - **DLQ:** guardan los mensajes 24 h (`x-message-ttl`).
@@ -367,28 +387,41 @@ cd rabbitmq
 Copy-Item .env.example .env          # cambia clave y cookie
 docker compose up -d                 # espera los 3 "healthy"
 
-# 2. ms-notificaciones (consumidores)
+# 2. Cluster Kafka (3 ZooKeeper + 3 brokers + Kafka UI) y sus tópicos
+cd ..\kafka
+docker compose up -d                 # deben quedar 7 contenedores "Up"; si un broker cae, espera 1 min y repite
+.\crear-topicos.ps1
+
+# 3. ms-notificaciones (consumidores de RabbitMQ)
 cd ..\ms-notificaciones
 .\mvnw.cmd spring-boot:run
 
-# 3. ms-rabbit-admin (con token de Cognito; o el perfil local-sin-seguridad SOLO para probar)
+# 4. ms-rabbit-admin (con token de Cognito; o el perfil local-sin-seguridad SOLO para probar)
 cd ..\ms-rabbit-admin
 .\mvnw.cmd spring-boot:run
 
-# 4. ms-reservas (raiz). Usa la base db_belleza_reserva en localhost:5432
+# 5. ms-analitica (consumidor de Kafka + pipeline de Kafka Streams)
+cd ..\ms-analitica
+.\mvnw.cmd spring-boot:run
+
+# 6. ms-kafka-admin (con token de Cognito; o el perfil local-sin-seguridad SOLO para probar)
+cd ..\ms-kafka-admin
+.\mvnw.cmd spring-boot:run
+
+# 7. ms-reservas (raiz). Usa la base db_belleza_reserva en localhost:5432
 cd ..
 .\mvnw.cmd spring-boot:run
 
-# 5. Front: config.json a partir del output de Terraform
+# 8. Front: config.json a partir del output de Terraform
 cd frontend
 npm ci
 terraform -chdir="..\infra" output -raw config_frontend | Out-File -Encoding ascii public\config.json
 npx ng serve                          # http://localhost:4200
 ```
 
-En local, los microservicios leen el usuario y la clave de RabbitMQ desde `rabbitmq/.env`, y se conectan a `localhost:5672,5673,5674`.
+En local, los microservicios leen el usuario y la clave de RabbitMQ desde `rabbitmq/.env`, y se conectan a `localhost:5672,5673,5674`. Los de Kafka se conectan a `localhost:9092,9093,9094`. El detalle de Kafka (tópicos, consumer groups, errores y demos) está en [Mensajería con Kafka](#mensajería-con-kafka).
 
-**Tests:** los tres microservicios corren con `./mvnw test` **sin** RabbitMQ, Cognito ni PostgreSQL; ms-reservas usa H2. El front, con `npx ng test --watch=false`.
+**Tests:** los cinco microservicios corren con `./mvnw test` **sin** RabbitMQ, Kafka, Cognito ni PostgreSQL; ms-reservas usa H2. El front, con `npx ng test --watch=false`.
 
 ### En la nube (AWS Academy)
 1. **Infraestructura:** copia [infra/terraform.tfvars.example](infra/terraform.tfvars.example) como `infra/terraform.tfvars`, que queda fuera de git, y completa los valores. Después:
@@ -399,13 +432,15 @@ En local, los microservicios leen el usuario y la clave de RabbitMQ desde `rabbi
    ```
    Se crean Cognito, API Gateway, ECS, ECR, RDS, Amplify y la **EC2 de RabbitMQ**. El *user data* de la EC2 clona el repositorio y levanta el cluster, ms-notificaciones y ms-rabbit-admin con `docker compose -f docker-compose.yml -f docker-compose.cloud.yml up -d --build`. Con `terraform -chdir="infra" output` ves la URL del panel de RabbitMQ, el comando SSH, `RABBITMQ_ADDRESSES` para ECS y la URL de la API de administración.
 2. **Backend en ECS:** [scripts/publicar-ecs.ps1](scripts/publicar-ecs.ps1). El script compila, sube la imagen a ECR, despliega la última revisión de la task definition y vuelve a apuntar el API Gateway a la tarea nueva.
-3. **Pipelines (GitHub Actions):** hay builds de los 3 microservicios y del front, más los deploys a ECS y Amplify desde `main`. Los secrets y variables que necesitan, y cómo renovar las credenciales del lab, están en [docs/PIPELINES.md](docs/PIPELINES.md).
+3. **Pipelines (GitHub Actions):** hay builds de los 5 microservicios y del front, más los deploys a ECS y Amplify desde `main`. Los secrets y variables que necesitan, y cómo renovar las credenciales del lab, están en [docs/PIPELINES.md](docs/PIPELINES.md).
 
 ---
 
 ## Requisitos de la evaluación → dónde se cumplen
 
-| Requisito (pauta EP3) | Dónde |
+### RabbitMQ
+
+| Requisito | Dónde |
 |---|---|
 | **Nombres de exchanges, colas y routing keys centralizados** | ms-reservas: [application.properties](src/main/resources/application.properties#L49) · ms-notificaciones: [application.yml](ms-notificaciones/src/main/resources/application.yml#L22) (incluye DLX, DLQ y reintentos) · las clases los leen con `${...}` |
 | **Beans `Queue`, `Exchange` y `Binding`** | [CitasRabbitConfig](ms-notificaciones/src/main/java/com/belleza/notificaciones/config/CitasRabbitConfig.java#L105): colas con `QueueBuilder.durable().quorum()`, [bindings](ms-notificaciones/src/main/java/com/belleza/notificaciones/config/CitasRabbitConfig.java#L139) y [bindings de las DLQ](ms-notificaciones/src/main/java/com/belleza/notificaciones/config/CitasRabbitConfig.java#L157) · productor: [RabbitProductorConfig](src/main/java/com/belleza/reservas/mensajeria/RabbitProductorConfig.java) |
@@ -421,17 +456,35 @@ En local, los microservicios leen el usuario y la clave de RabbitMQ desde `rabbi
 | **Cluster RabbitMQ (≥ 2 nodos) con docker compose** | [rabbitmq/docker-compose.yml](rabbitmq/docker-compose.yml) (3 nodos), [rabbitmq.conf](rabbitmq/rabbitmq.conf), [override para la nube](rabbitmq/docker-compose.cloud.yml), [EC2 en Terraform](infra/ec2-rabbitmq.tf) |
 | **Secretos fuera del repositorio (`.gitignore`)** | [.gitignore](.gitignore#L36) (`.env`, `*.tfvars`, `*.tfstate`, `.terraform/`, `*.tfplan`) · [frontend/.gitignore](frontend/.gitignore#L47) (`config.json`) · `.gitignore` propio en [ms-notificaciones](ms-notificaciones/.gitignore) y [ms-rabbit-admin](ms-rabbit-admin/.gitignore) · plantillas sin valores: [rabbitmq/.env.example](rabbitmq/.env.example), [infra/terraform.tfvars.example](infra/terraform.tfvars.example) |
 
+### Kafka
+
+| Requisito | Dónde |
+|---|---|
+| **Productores y consumidores con DTO** | Productor: [CitaHistorialPublicador](src/main/java/com/belleza/reservas/mensajeria/CitaHistorialPublicador.java) con el DTO [CitaHistorialEvento](src/main/java/com/belleza/reservas/mensajeria/CitaHistorialEvento.java) · consumidor: [CitaHistorialConsumidor](ms-analitica/src/main/java/com/belleza/analitica/historial/CitaHistorialConsumidor.java) con su propia copia del [DTO](ms-analitica/src/main/java/com/belleza/analitica/historial/CitaHistorialEvento.java) (validado con `@Valid`) · pipeline: [PipelineTopology](ms-analitica/src/main/java/com/belleza/analitica/streams/PipelineTopology.java) → [EstadoCita](ms-analitica/src/main/java/com/belleza/analitica/streams/EstadoCita.java) |
+| **Cliente Kafka configurado** | `spring-boot-starter-kafka` en [ms-reservas](pom.xml) y [ms-analitica](ms-analitica/pom.xml) · productor en [application.properties](src/main/resources/application.properties) (3 brokers, `KAFKA_BOOTSTRAP_SERVERS`, serializadores String/JSON, `acks=all`, idempotencia, `max.block.ms`, batch/linger/snappy) · consumidor y Streams en [application.properties](ms-analitica/src/main/resources/application.properties) |
+| **Consumer groups** | `analitica` ([CitaHistorialConsumidor](ms-analitica/src/main/java/com/belleza/analitica/historial/CitaHistorialConsumidor.java)), `salon-pipeline-app` (Kafka Streams) y `carga-lento` ([SlowConsumer](ms-analitica/src/main/java/com/belleza/analitica/carga/SlowConsumer.java)) · reparto de particiones entre 2 instancias y lag: [Consumer groups](#consumer-groups) y [Offsets y lag](#offsets-y-lag) |
+| **Parámetros de los tópicos** | [crear-topicos.ps1](kafka/crear-topicos.ps1) / [.sh](kafka/crear-topicos.sh): particiones, factor de réplica, `cleanup.policy` (`delete` y `compact`), `retention.ms` y `min.insync.replicas` · retención por defecto del broker en [docker-compose.yml](kafka/docker-compose.yml) |
+| **2 tópicos con 3 particiones y 3 réplicas** | `salon.citas.historial` y `salon.citas.estado-actual` (más la DLT y el de carga), todos 3×3: [crear-topicos.ps1](kafka/crear-topicos.ps1) · [tabla de tópicos](#tópicos) |
+| **Manejo de errores** | [KafkaRetryConfig](ms-analitica/src/main/java/com/belleza/analitica/config/KafkaRetryConfig.java): validación, `ErrorHandlingDeserializer`, 4 reintentos con backoff exponencial (1/2/4/8 s), no reintentables y DLT `salon.citas.historial.DLT` · idempotencia: [ProcesadorHistorial](ms-analitica/src/main/java/com/belleza/analitica/historial/ProcesadorHistorial.java) + [processed_messages](ms-analitica/src/main/java/com/belleza/analitica/idempotencia/ProcessedMessage.java) · correlation ID en el MDC |
+| **API REST de administración (ms-kafka-admin)** | [AdminController](ms-kafka-admin/src/main/java/com/belleza/kafkaadmin/controller/AdminController.java) (8 endpoints en `/v1/admin`) · [KafkaAdminService](ms-kafka-admin/src/main/java/com/belleza/kafkaadmin/service/KafkaAdminService.java) con el `AdminClient` · [ManejadorErrores](ms-kafka-admin/src/main/java/com/belleza/kafkaadmin/exception/ManejadorErrores.java) · [tests](ms-kafka-admin/src/test/java/com/belleza/kafkaadmin) · [README](ms-kafka-admin/README.md) |
+| **docker-compose con ZooKeeper y brokers** | [kafka/docker-compose.yml](kafka/docker-compose.yml): ensemble de 3 ZooKeeper (tolera la caída de 1) y 3 brokers |
+| **Kafka UI** | Servicio `kafka-ui` en [kafka/docker-compose.yml](kafka/docker-compose.yml), en http://localhost:8090 |
+| **Kafka no afecta a RabbitMQ** | ms-reservas publica en los dos de forma independiente ([CitaService](src/main/java/com/belleza/reservas/service/CitaService.java)). Si Kafka falla, [CitaHistorialPublicador](src/main/java/com/belleza/reservas/mensajeria/CitaHistorialPublicador.java) solo registra el error (en 3 s como máximo) y la cita y el evento de RabbitMQ siguen igual · [test](src/test/java/com/belleza/reservas/mensajeria/CitaHistorialPublicadorTest.java) |
+
 ---
 
 ## Limitaciones conocidas
-- **La idempotencia vive en memoria:** se pierde al reiniciar ms-notificaciones y no se comparte entre réplicas. En producción iría en una base de datos o en Redis.
+- **La idempotencia de ms-notificaciones vive en memoria:** se pierde al reiniciarlo y no se comparte entre réplicas. En producción iría en una base de datos o en Redis. (ms-analitica ya la guarda en una tabla, `processed_messages`.)
+- **Kafka solo corre en local:** el clúster, ms-analitica y ms-kafka-admin no están desplegados en AWS. Para llevarlos a la nube haría falta un clúster Kafka alcanzable desde ECS y la variable `KAFKA_BOOTSTRAP_SERVERS` en la task definition de ms-reservas.
 - **Tráfico sin cifrar detrás del Gateway:** entre el API Gateway y los servicios (ECS y EC2) el tráfico va por HTTP. Sin balanceador ni VPC Link, los puertos 8080 y 8082 están expuestos; los protege la validación del JWT en cada microservicio.
 - **Contraseñas como variables de entorno:** las de base de datos y RabbitMQ llegan a ECS y a la EC2 así. Lo recomendable sería usar Secrets Manager o SSM Parameter Store, pero AWS Academy limita los roles disponibles.
 
 ## Más documentación
 - [rabbitmq/README.md](rabbitmq/README.md): el cluster de 3 nodos, cómo verlo y la prueba de failover.
-- [ms-notificaciones/README.md](ms-notificaciones/README.md): los consumidores y la guía 2.1.2.
+- [ms-notificaciones/README.md](ms-notificaciones/README.md): los consumidores y el ejemplo *Hello World*.
 - [ms-rabbit-admin/README.md](ms-rabbit-admin/README.md): los endpoints, los bodies, los errores y ejemplos con curl.
+- [ms-kafka-admin/README.md](ms-kafka-admin/README.md): los endpoints de administración de Kafka, los errores y ejemplos con curl.
+- [docs/PIPELINES.md](docs/PIPELINES.md): los workflows de GitHub Actions, los secrets y cómo renovar las credenciales del lab.
 - [docs/PIPELINES.md](docs/PIPELINES.md): los 6 workflows de GitHub Actions, sus secrets y variables.
 - [frontend/README.md](frontend/README.md): los comandos de Angular CLI.
 
